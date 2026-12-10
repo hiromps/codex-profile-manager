@@ -21,6 +21,7 @@ Open **Codex Profile Manager** from the Start menu or desktop, then add a profil
 - **Accounts** — Add a profile such as `work`, sign in with your browser or a device code, and select a default. The GUI currently uses Japanese labels.
 - **Workspace and usage** — See the active workspace, switch to another workspace available to the login, and view the remaining Codex usage and reset times reported by ChatGPT.
 - **Shared history** — Search local sessions and resume them with the selected profile.
+- **Launch permissions** — Use **起動時の権限** at the top of the GUI to follow the shared config, use read-only, allow workspace writes with approvals, or select YOLO (no sandbox and no approval prompts). The selection applies to new and resumed sessions launched from the GUI. Reopening the GUI returns to the shared-config option.
 - **Project favorites** — Save a working folder with an optional profile and workspace, then start a new session or reopen a recent one.
 
 ```powershell
@@ -36,11 +37,17 @@ A new install stores data under `%LOCALAPPDATA%\CodexProfileManager`. Individual
 
 Codex stores each profile's credentials locally. Treat `auth.json` like a password and leave it outside the repository. ChatGPT cloud history, Desktop app sign-in, and workspace permissions are managed by their respective services. Local sessions within this manager are shared across its profiles, so use the workspace appropriate for the session you open.
 
+### Move profiles to another PC
+
+Click **エクスポート** to save a JSON file listing your profile names and default. On the other Windows PC, install this app, click **インポート**, and select the JSON. Existing profiles keep their authentication and current default. When importing into an empty installation, the app restores the exported default and generates the profile CLI commands. Sign in to the same ChatGPT account for each imported profile and choose its workspace. The transfer file contains only profile names and the default. Shared settings, credentials, and chat history are stored on the original PC.
+
 ## 日本語
 
 Windows向けのCodex CLIプロファイル管理ツールです。アカウントとワークスペースの切り替え、残り利用枠、MCPなどの共通設定、共有履歴、案件のお気に入りに対応します。
 
 Python 3.12以上とCodex CLIを入れ、上のPowerShellコマンドでセットアップしてください。シンボリックリンクが作成できない場合は、Windowsの開発者モードを有効にしてください。スタートメニューの **Codex Profile Manager** を起動し、**アカウントを追加** と **ブラウザーでログイン** で設定できます。`codex-profile` はGUIで指定した既定プロファイルを起動します。
+
+PCを移行する場合は、左側の **エクスポート** でJSONを保存し、移行先の **インポート** から読み込みます。移行先で同じChatGPTアカウントにログインしてください。
 
 ## Development
 

@@ -30,6 +30,7 @@ OPTIONAL_SETTINGS = ("AGENTS.md", "AGENTS.override.md", "hooks.json")
 AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_REFRESH_TOKEN",
             "CODEX_ID_TOKEN", "OPENAI_CODEX_ACCOUNT_ID", "CODEX_AUTH_FILE")
 KEEP_OPEN = "--codex-manager-keep-open"
+PROFILE_TRANSFER_FORMAT = "codex-profile-manager"
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,12 @@ class Favorite:
     profile: str | None
     workspace_id: str | None
     workspace_label: str | None
+
+
+@dataclass(frozen=True)
+class ProfileImport:
+    added: tuple[str, ...]
+    skipped: tuple[str, ...]
 
 
 def account_workspaces(result):
@@ -537,27 +544,84 @@ class Manager:
             if name in state["profiles"]:
                 raise ValueError(f"codex-{name} は登録済みです。")
             self.base_layout()
-            backup = self.data / "backups" / stamp() / name
-            existing = self.profile_home(name)
-            if existing.is_dir() and existing != self.shared:
-                for key in LOGS:
-                    entry = existing / key
-                    common = self.shared / key
-                    if entry.is_file() and not same_path(entry, common):
-                        backup.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(common, backup / f"previous-shared-{key}")
-                        merge_jsonl(common, [entry], by_id=key == "session_index.jsonl")
-            path = self.attach(name, backup)
-            previous_index = path / "state_5.sqlite"
-            if path != self.shared and previous_index.is_file():
-                backup.mkdir(parents=True, exist_ok=True)
-                merge_index(self.shared / "state_5.sqlite", [previous_index],
-                            {path: self.session_root}, backup / "previous-shared-state_5.sqlite")
-            self.shim(name)
-            state["profiles"] = sorted([*state["profiles"], name])
-            state["active"] = state["active"] or name
-            self.save(state)
-            return path
+            return self.register_profile(name, state)
+
+    def register_profile(self, name, state):
+        backup = self.data / "backups" / stamp() / name
+        existing = self.profile_home(name)
+        if existing.is_dir() and existing != self.shared:
+            for key in LOGS:
+                entry = existing / key
+                common = self.shared / key
+                if entry.is_file() and not same_path(entry, common):
+                    backup.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(common, backup / f"previous-shared-{key}")
+                    merge_jsonl(common, [entry], by_id=key == "session_index.jsonl")
+        path = self.attach(name, backup)
+        previous_index = path / "state_5.sqlite"
+        if path != self.shared and previous_index.is_file():
+            backup.mkdir(parents=True, exist_ok=True)
+            merge_index(self.shared / "state_5.sqlite", [previous_index],
+                        {path: self.session_root}, backup / "previous-shared-state_5.sqlite")
+        self.shim(name)
+        state["profiles"] = sorted([*state["profiles"], name])
+        state["active"] = state["active"] or name
+        self.save(state)
+        return path
+
+    def export_profiles(self, path):
+        path = Path(path)
+        destination = path.resolve()
+        if destination.suffix.lower() != ".json" or destination.name.lower() in {
+            "auth.json", "profiles.json", "favorites.json",
+        }:
+            raise ValueError("書き出し用のJSONファイル名を指定してください。")
+        state = self.state()
+        record = {"format": PROFILE_TRANSFER_FORMAT, "version": 1,
+                  "profiles": state["profiles"], "default": state["active"]}
+        atomic_write(path, (json.dumps(record, indent=2) + "\n").encode("utf-8"))
+
+    def import_profiles(self, path):
+        with Path(path).open("rb") as source:
+            contents = source.read(65537)
+        if len(contents) > 65536:
+            raise ValueError("プロファイル移行ファイルのサイズが上限（64 KB）を超えています。")
+        try:
+            record = json.loads(contents.decode("utf-8-sig"))
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise ValueError("プロファイル移行ファイルを読み込めませんでした。") from error
+        if (not isinstance(record, dict) or set(record) != {"format", "version", "profiles", "default"}
+                or record["format"] != PROFILE_TRANSFER_FORMAT
+                or type(record["version"]) is not int or record["version"] != 1
+                or not isinstance(record["profiles"], list)
+                or any(not isinstance(name, str) for name in record["profiles"])):
+            raise ValueError("対応するCodex Profile Manager移行ファイルを選んでください。")
+        names = tuple(clean_name(name) for name in record["profiles"])
+        default = record["default"]
+        if isinstance(default, str):
+            default = clean_name(default)
+        if len(set(names)) != len(names) or (default is not None and default not in names):
+            raise ValueError("重複したプロファイル名、または無効な既定プロファイルがあります。")
+
+        added, skipped = [], []
+        with self.lock():
+            state = self.state()
+            restore_default = not state["active"]
+            if names:
+                self.base_layout()
+            for name in names:
+                if name in state["profiles"]:
+                    skipped.append(name)
+                    continue
+                try:
+                    self.register_profile(name, state)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    raise RuntimeError(f"codex-{name} を取り込めませんでした。追加済み {len(added)} 件。\n{error}") from error
+                added.append(name)
+            if restore_default and default is not None and default != state["active"]:
+                state["active"] = default
+                self.save(state)
+        return ProfileImport(tuple(added), tuple(skipped))
 
     def select(self, name):
         with self.lock():

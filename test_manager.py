@@ -1,4 +1,5 @@
 import contextlib
+import json
 import runpy
 import sqlite3
 import tempfile
@@ -30,6 +31,49 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(manager.sessions, manager.data / "shared" / "sessions")
         for name in (".codex", ".codex-a", ".codex-b"):
             self.assertEqual((manager.home / name / "config.toml").read_text(), "# existing")
+
+    def test_profile_transfer_recreates_names_and_default_without_credentials(self):
+        source = self.manager
+        source.add("personal")
+        source.add("work")
+        source.select("work")
+        source.profile_home("work").joinpath("auth.json").write_text('{"test_secret":"fixture-only"}')
+        transfer = source.home / "transfer.json"
+        source.export_profiles(transfer)
+        self.assertEqual(json.loads(transfer.read_text(encoding="utf-8")),
+                         {"format": "codex-profile-manager", "version": 1,
+                          "profiles": ["personal", "work"], "default": "work"})
+
+        target = Manager(source.home / "target", source.data / "target", source.data / "bin")
+        target.data.mkdir()
+        (target.data / "launcher.exe").write_bytes(b"test launcher")
+        target.install()
+        outcome = target.import_profiles(transfer)
+        self.assertEqual(outcome.added, ("personal", "work"))
+        self.assertEqual(target.active(), "work")
+        self.assertEqual(target.resolve("profile"), "work")
+        self.assertTrue((target.shims / "codex-work.exe").exists())
+        self.assertFalse(target.profile_home("work").joinpath("auth.json").exists())
+
+    def test_profile_import_preserves_existing_registration_and_rejects_invalid_file(self):
+        manager = self.manager
+        manager.add("work")
+        auth = manager.profile_home("work") / "auth.json"
+        auth.write_text("existing")
+        transfer = manager.home / "transfer.json"
+        record = {"format": "codex-profile-manager", "version": 1,
+                  "profiles": ["work", "new"], "default": "new"}
+        transfer.write_text(json.dumps(record), encoding="utf-8")
+        outcome = manager.import_profiles(transfer)
+        self.assertEqual(outcome.added, ("new",))
+        self.assertEqual(outcome.skipped, ("work",))
+        self.assertEqual(manager.active(), "work")
+        self.assertEqual(auth.read_text(), "existing")
+        for bad in (["okay", "../escape"], ["okay", "OKAY"], ["okay", 42]):
+            transfer.write_text(json.dumps(dict(record, profiles=bad)), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                manager.import_profiles(transfer)
+            self.assertEqual(manager.profiles(), ["new", "work"])
 
     def test_legacy_install_keeps_existing_profile_and_shared_paths(self):
         manager = self.manager
@@ -255,6 +299,17 @@ class UsageDisplayTests(unittest.TestCase):
         self.assertEqual(display(10), ("10% · わずか", "critical"))
         self.assertEqual(display(30), ("30% · 少なめ", "low"))
         self.assertEqual(display(31), ("31%", "healthy"))
+
+    def test_gui_launch_arguments_support_permission_presets_and_resume(self):
+        launch_args = self.ui["session_args"]
+        self.assertEqual(launch_args("config", []), [])
+        self.assertEqual(launch_args("read-only", []),
+                         ["--sandbox", "read-only", "--ask-for-approval", "never"])
+        self.assertEqual(launch_args("workspace-write", ["resume", "thread-id"]),
+                         ["resume", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                          "-c", 'approvals_reviewer="user"', "thread-id"])
+        self.assertEqual(launch_args("yolo", ["resume", "thread-id"]),
+                         ["resume", "--dangerously-bypass-approvals-and-sandbox", "thread-id"])
 
     def test_reset_countdown_boundaries_and_unknown_value(self):
         display = self.ui["reset_display"]

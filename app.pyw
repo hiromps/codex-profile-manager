@@ -29,6 +29,26 @@ BLUE = "#acd4ff"
 UI = ("Yu Gothic UI", 11)
 MONO = ("Cascadia Mono", 11)
 
+PERMISSION_PRESETS = (
+    ("config", "共通設定に従う", "設定ファイルに従って起動"),
+    ("read-only", "読み取り専用", "読み取りのみ · 承認要求なし"),
+    ("workspace-write", "ワークスペース書き込み", "作業範囲外の操作は承認制"),
+    ("yolo", "YOLO（フルアクセス）", "サンドボックスなし · 承認なし"),
+)
+PERMISSION_FLAGS = {
+    "config": (),
+    "read-only": ("--sandbox", "read-only", "--ask-for-approval", "never"),
+    "workspace-write": ("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                        "-c", 'approvals_reviewer="user"'),
+    "yolo": ("--dangerously-bypass-approvals-and-sandbox",),
+}
+
+
+def session_args(mode, args):
+    if args and args[0] == "resume":
+        return ["resume", *PERMISSION_FLAGS[mode], *args[1:]]
+    return [*PERMISSION_FLAGS[mode], *args]
+
 
 def remaining_display(remaining):
     if remaining <= 10:
@@ -117,7 +137,19 @@ class App:
     def layout(self):
         top = tk.Frame(self.root, bg=BG)
         top.pack(fill="x", padx=26, pady=(17, 12))
-        self.label(top, "Codex Profile Manager", font=("Segoe UI Semibold", 24)).pack(anchor="w")
+        self.label(top, "Codex Profile Manager", font=("Segoe UI Semibold", 24)).pack(side="left")
+        permissions = tk.Frame(top, bg=BG)
+        permissions.pack(side="right")
+        self.label(permissions, "起動時の権限").grid(row=0, column=0, padx=(0, 9), sticky="w")
+        self.permission_choice = ttk.Combobox(
+            permissions, state="readonly", width=23, values=[preset[1] for preset in PERMISSION_PRESETS],
+        )
+        self.permission_choice.grid(row=0, column=1, sticky="ew")
+        self.permission_choice.current(0)
+        self.permission_detail = self.label(permissions, color=MUTED, font=("Yu Gothic UI", 9))
+        self.permission_detail.grid(row=1, column=1, sticky="w")
+        self.permission_choice.bind("<<ComboboxSelected>>", self.update_permission_detail)
+        self.update_permission_detail()
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, padx=26)
         left = tk.Frame(body, bg=PANEL, width=245, padx=14, pady=15)
@@ -131,6 +163,10 @@ class App:
         self.listbox.bind("<<ListboxSelect>>", lambda _: self.render_selection())
         self.listbox.bind("<Double-1>", lambda _: self.launch_selected())
         self.button(left, "＋ アカウントを追加", self.add).pack(fill="x")
+        transfer = tk.Frame(left, bg=PANEL)
+        transfer.pack(fill="x", pady=(8, 0))
+        self.button(transfer, "インポート", self.import_profiles).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.button(transfer, "エクスポート", self.export_profiles).pack(side="left", fill="x", expand=True)
 
         right = tk.Frame(body, bg=BG)
         right.pack(side="left", fill="both", expand=True, padx=(19, 0))
@@ -150,6 +186,14 @@ class App:
         footer.pack(fill="x", padx=26, pady=(10, 15))
         self.label(footer, variable=self.banner, color=MUTED).pack(side="left", fill="x", expand=True)
         self.button(footer, "作業フォルダー…", self.choose_directory).pack(side="right")
+
+    def update_permission_detail(self, _event=None):
+        mode, _, description = PERMISSION_PRESETS[self.permission_choice.current()]
+        self.permission_detail.configure(text=description, fg=WARN if mode == "yolo" else MUTED)
+
+    def session_command(self, args):
+        mode, _, _ = PERMISSION_PRESETS[self.permission_choice.current()]
+        return session_args(mode, args)
 
     def selection(self):
         selected = self.listbox.curselection()
@@ -485,14 +529,15 @@ class App:
             self.banner.set("左側のアカウントと再開するセッションを選択してください")
             return
         cwd = Path(self.records[choices[0]])
-        self.terminal(name, ["resume", choices[0]], cwd=cwd if cwd.is_dir() else self.cwd, keep=True)
+        args = self.session_command(["resume", choices[0]])
+        self.terminal(name, args, cwd=cwd if cwd.is_dir() else self.cwd, keep=True)
 
     def launch_selected(self):
         if name := self.selection():
             if ("switch", name) in self.pending:
                 self.banner.set("ワークスペースの切り替えが完了してから起動してください")
                 return
-            self.terminal(name, [])
+            self.terminal(name, self.session_command([]))
 
     def show_shared_history(self):
         if self.history_favorite:
@@ -594,8 +639,10 @@ class App:
         if any((action, profile) in self.pending for action in ("switch", "login", "delete", "favorite")):
             self.banner.set("このアカウントで進行中の操作が完了してから起動してください")
             return
+        keep = bool(args)
+        command_args = self.session_command(args)
         if not item.workspace_id:
-            self.terminal(profile, args, cwd=Path(item.folder), keep=bool(args))
+            self.terminal(profile, command_args, cwd=Path(item.folder), keep=keep)
             return
         self.banner.set(f"案件「{item.name}」のワークスペースを確認しています…")
 
@@ -606,7 +653,7 @@ class App:
                 raise ValueError(f"案件のワークスペースは「{item.workspace_label or '指定済み'}」です。\n"
                                  f"codex-{profile} の現在のワークスペースは「{actual}」です。\n"
                                  "アカウント管理で切り替えるか、案件の設定を見直してください。")
-            return Path(item.folder), args
+            return Path(item.folder), command_args, keep
 
         self.work("favorite", profile, check)
 
@@ -657,6 +704,29 @@ class App:
         if name and name.strip():
             self.banner.set("共有設定とCLIコマンドを準備しています…")
             self.work("add", name.strip().lower(), lambda: self.manager.add(name))
+
+    def export_profiles(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="プロファイルをエクスポート", defaultextension=".json",
+            initialfile="codex-profile-transfer.json", filetypes=[("JSON ファイル", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            self.manager.export_profiles(path)
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return
+        self.banner.set("移行用ファイルを保存しました")
+
+    def import_profiles(self):
+        if ("import", "") in self.pending:
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="プロファイルをインポート",
+                                          filetypes=[("JSON ファイル", "*.json")])
+        if path:
+            self.banner.set("プロファイルをインポート中…")
+            self.work("import", "", lambda: self.manager.import_profiles(path))
 
     def remove(self, name):
         if any((action, name) in self.pending for action in ("login", "switch", "delete", "favorite")):
@@ -764,8 +834,18 @@ class App:
                     self.apply_account(name, "接続済み", self.auth.get(name, ("", "", None))[1], value)
                     self.banner.set(f"codex-{name} を「{value.current.label}」に切り替えました")
             elif action == "favorite" and not error:
-                folder, args = value
-                self.terminal(name, args, cwd=folder, keep=bool(args))
+                folder, args, keep = value
+                self.terminal(name, args, cwd=folder, keep=keep)
+            elif action == "import":
+                self.refresh(preferred=value.added[0] if value and value.added else None)
+                if error:
+                    self.banner.set("")
+                    self.error(error)
+                else:
+                    summary = f"追加 {len(value.added)} 件 · 登録済み {len(value.skipped)} 件"
+                    if value.added:
+                        summary += "。未認証のプロファイルはログインしてください。"
+                    self.banner.set(summary)
             elif error:
                 self.banner.set("")
                 self.error(error)
