@@ -3,7 +3,16 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $dataDir = Join-Path $env:LOCALAPPDATA 'CodexProfileManager'
-$python = (& python -c 'import sys; assert sys.version_info >= (3, 12); import tkinter; print(sys.executable)')
+$pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($pythonCommand) {
+    $python = (& $pythonCommand.Source -c 'import sys; assert sys.version_info >= (3, 12); import tkinter; print(sys.executable)')
+}
+if (-not $python) {
+    $py = Get-Command py.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($py) {
+        $python = (& $py.Source -3 -c 'import sys; assert sys.version_info >= (3, 12); import tkinter; print(sys.executable)')
+    }
+}
 if ($LASTEXITCODE -ne 0 -or -not $python) {
     throw 'Install Python 3.12 or newer with Tkinter and run this script again.'
 }
@@ -16,15 +25,6 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 }
 
 [void][IO.Directory]::CreateDirectory($dataDir)
-$linkProbe = Join-Path $dataDir ('link-check-' + [guid]::NewGuid().ToString('N'))
-try {
-    & $python -X utf8 -c 'import sys; from pathlib import Path; link = Path(sys.argv[1]); link.symlink_to(sys.executable); link.unlink()' $linkProbe 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'Symbolic links unavailable.' }
-}
-catch {
-    throw 'Enable Windows Developer Mode for symbolic links, then run Install.ps1 again.'
-}
-
 $launcherPath = Join-Path $dataDir 'launcher.exe'
 $staged = Join-Path $dataDir ('launcher-' + [guid]::NewGuid().ToString('N') + '.exe')
 & $compiler /nologo /optimize+ /target:exe "/out:$staged" (Join-Path $PSScriptRoot 'Launcher.cs')

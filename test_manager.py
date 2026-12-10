@@ -127,9 +127,42 @@ class ProfileTests(unittest.TestCase):
         previous.joinpath("config.toml").write_text('model = "old"')
         manager.add("a")
         self.assertEqual(previous.joinpath("auth.json").read_text(), '{"old":true}')
-        self.assertTrue(previous.joinpath("config.toml").is_symlink())
+        self.assertTrue(previous.joinpath("config.toml").samefile(manager.config))
         old_configs = list(manager.data.glob("backups/*/a/config.toml"))
         self.assertEqual([item.read_text() for item in old_configs], ['model = "old"'])
+
+    def test_config_stays_shared_after_atomic_writes(self):
+        manager = self.manager
+        first, other = manager.add("a"), manager.add("c")
+        local = first / "config.toml"
+        target = manager.config
+        self.assertFalse(local.is_symlink())
+        self.assertTrue(local.samefile(target))
+        replacement = first / "replacement"
+        replacement.write_text('model = "profile-edit"')
+        replacement.replace(local)
+        manager.sync_named_profiles("a", manager.data / "profile-edit")
+        manager.sync_named_profiles("c", manager.data / "other")
+        self.assertEqual((other / "config.toml").read_text(), 'model = "profile-edit"')
+        replacement.write_text('model = "shared-edit"')
+        replacement.replace(target)
+        manager.sync_named_profiles("a", manager.data / "shared-edit")
+        self.assertTrue(local.samefile(target))
+        self.assertEqual(local.read_text(), 'model = "shared-edit"')
+
+    def test_session_names_rejoin_after_index_replacement(self):
+        manager = self.manager
+        profile = manager.add("work")
+        local = profile / "session_index.jsonl"
+        common = manager.shared / local.name
+        common.write_text('{"id":"base","updated_at":"2026-01-01","thread_name":"base"}\n')
+        replacement = profile / "replacement"
+        replacement.write_text('{"id":"new","updated_at":"2026-01-02","thread_name":"new"}\n')
+        replacement.replace(local)
+        manager.sync_history_links("work", manager.data / "repair")
+        self.assertTrue(local.samefile(common))
+        self.assertIn('"base"', common.read_text())
+        self.assertIn('"new"', common.read_text())
 
     def test_resume_index_import_normalizes_old_home_without_changing_creator(self):
         manager = self.manager

@@ -1,14 +1,17 @@
 # Codex Profile Manager
 
+[日本語ガイド](README.ja.md)
+
 A Windows desktop app for signing in to multiple ChatGPT accounts, switching workspaces, and sharing local Codex CLI settings and sessions across profiles. This is an independent project.
 
 ## Install on Windows
 
 1. Install [Python 3.12 or later](https://www.python.org/downloads/windows/) with Tkinter and make sure `python` is on PATH.
 2. Install the [Codex CLI](https://developers.openai.com/codex/cli/) and check that `codex --version` works. This project was tested with Codex CLI 0.175.0.
-3. In Windows Settings, enable **Developer Mode** if symbolic links are unavailable. The installer uses NTFS links for shared settings and checks permission before setup.
-4. Download the source from [Releases](https://github.com/hiromps/codex-profile-manager/releases) or clone this repository. Extract or clone it into a permanent folder on a local NTFS drive.
-5. In that folder, run the installer in PowerShell. Windows .NET Framework is used to build the small CLI launcher.
+3. Download the source from [Releases](https://github.com/hiromps/codex-profile-manager/releases) or clone this repository. Extract or clone it into a permanent folder on a local NTFS drive.
+4. Double-click **Setup.cmd** in the extracted folder. The app uses Windows .NET Framework to build its launcher. Standard Windows users can install it with Developer Mode turned off.
+
+You can also run the installer from PowerShell in that folder.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
@@ -43,14 +46,10 @@ Click **エクスポート** to save a JSON file listing your profile names and 
 
 ## 日本語
 
-Windows向けのCodex CLIプロファイル管理ツールです。アカウントとワークスペースの切り替え、残り利用枠、MCPなどの共通設定、共有履歴、案件のお気に入りに対応します。
-
-Python 3.12以上とCodex CLIを入れ、上のPowerShellコマンドでセットアップしてください。シンボリックリンクが作成できない場合は、Windowsの開発者モードを有効にしてください。スタートメニューの **Codex Profile Manager** を起動し、**アカウントを追加** と **ブラウザーでログイン** で設定できます。`codex-profile` はGUIで指定した既定プロファイルを起動します。
-
-PCを移行する場合は、左側の **エクスポート** でJSONを保存し、移行先の **インポート** から読み込みます。移行先で同じChatGPTアカウントにログインしてください。
+Windowsへの導入手順と操作方法は、[日本語ガイド](README.ja.md)をご覧ください。
 
 ## Development
 
-On Windows, run `python -m unittest -v` from the source directory. The tests for shared paths use a temporary directory and need symbolic-link permission.
+On Windows, run `python -m unittest -v` from the source directory. The shared-path tests use an NTFS temporary directory.
 
 [MIT License](LICENSE)

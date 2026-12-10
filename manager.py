@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import json
 import msvcrt
 import os
@@ -326,7 +327,7 @@ def merge_index(target, sources, roots, backup):
 
 
 def link(source, target, backup, *, directory=False):
-    if lexists(source) and same_path(source, target):
+    if same_path(source, target) or (source.is_file() and target.is_file() and source.samefile(target)):
         return
     moved = False
     if lexists(source):
@@ -347,7 +348,7 @@ def link(source, target, backup, *, directory=False):
             if result.returncode != 0:
                 raise OSError(f"ジャンクションを作成できませんでした ({result.returncode})。")
         else:
-            source.symlink_to(target)
+            os.link(target, source)
     except Exception:
         if moved:
             os.replace(backup, source)
@@ -450,7 +451,7 @@ class Manager:
             link(path / key, destination, backup / key, directory=True)
         if path != self.shared:
             for key in (*(item for item in DIRECTORIES if item not in LOCK_DIRS),
-                        "config.toml", *LOGS, *(name + ".lock" for name in LOGS)):
+                        *LOGS, *(name + ".lock" for name in LOGS)):
                 destination = self.shared / key
                 directory = key in DIRECTORIES
                 if directory:
@@ -508,10 +509,46 @@ class Manager:
             target = self.shared / item.name
             if not target.exists() and item.is_file():
                 atomic_write(target, item.read_bytes())
-        common = [*self.shared.glob("*.config.toml"), *(self.shared / name for name in OPTIONAL_SETTINGS)]
+        common = [self.config, *self.shared.glob("*.config.toml"),
+                  *(self.shared / key for key in OPTIONAL_SETTINGS)]
         for target in common:
             if target.is_file():
-                link(path / target.name, target, backup / target.name)
+                self.sync_setting(name, path / target.name, target, backup / target.name)
+
+    def sync_history_links(self, name, backup):
+        path = self.profile_home(name)
+        if path == self.shared:
+            return
+        for key in LOGS:
+            local, common = path / key, self.shared / key
+            if local.is_file() and (not common.is_file() or not local.samefile(common)):
+                merge_jsonl(common, [local], by_id=key == "session_index.jsonl")
+            elif not common.exists():
+                common.touch()
+            link(local, common, backup / key)
+
+    def sync_setting(self, name, local, target, backup):
+        if local.is_symlink() and same_path(local, target):
+            return
+        marker = self.data / "settings-sync" / name / target.name
+        shared_content = target.read_bytes()
+        shared_hash = hashlib.sha256(shared_content).hexdigest()
+        previous = marker.read_text(encoding="ascii") if marker.is_file() else None
+        linked = local.is_file() and local.samefile(target)
+        if not linked:
+            if previous and local.is_file() and not local.is_symlink():
+                content = local.read_bytes()
+                local_hash = hashlib.sha256(content).hexdigest()
+                if shared_hash == previous and local_hash != previous:
+                    atomic_write(target, content)
+                    shared_hash = local_hash
+                elif local_hash not in (previous, shared_hash):
+                    print(f"Codex Profile Manager: 設定の競合。プロファイル側の変更を {backup} に保存します。",
+                          file=sys.stderr)
+            link(local, target, backup)
+        if previous != shared_hash:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(marker, shared_hash.encode("ascii"))
 
     def shim(self, name):
         if self.shims is None:
@@ -848,12 +885,20 @@ def main():
             name = manager.resolve(args[0])
             backup = manager.data / "backups" / stamp() / name
             manager.sync_named_profiles(name, backup)
+            manager.sync_history_links(name, backup)
             pending = manager.sync_locks(name, backup)
             manager.guard_resume(args[1:])
         if "resume" in args[1:] and pending:
             print(f"codex-{name}: 以前のCodexウィンドウが使っているセッションは、閉じてから再開してください。",
                   file=sys.stderr)
-        code = manager.run(name, args[1:]).returncode
+        try:
+            code = manager.run(name, args[1:]).returncode
+        finally:
+            with manager.lock():
+                if name in manager.profiles():
+                    backup = manager.data / "backups" / stamp() / name
+                    manager.sync_named_profiles(name, backup)
+                    manager.sync_history_links(name, backup)
     except KeyboardInterrupt:
         code = 130
     except (OSError, ValueError, sqlite3.Error) as error:
