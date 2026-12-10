@@ -1,0 +1,271 @@
+import contextlib
+import runpy
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from manager import Manager, account_workspaces, merge_index, merge_jsonl, selected_workspace, usage_windows
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.manager = Manager(root / "home", root / "manager")
+        self.manager.home.mkdir()
+
+    def test_fresh_install_does_not_touch_existing_codex_homes(self):
+        manager = self.manager
+        for name in (".codex", ".codex-a", ".codex-b"):
+            path = manager.home / name
+            path.mkdir()
+            (path / "config.toml").write_text("# existing")
+        manager.install()
+        account = manager.add("work")
+        self.assertEqual(manager.profiles(), ["work"])
+        self.assertEqual(account, manager.data / "accounts" / "work")
+        self.assertEqual(manager.sessions, manager.data / "shared" / "sessions")
+        for name in (".codex", ".codex-a", ".codex-b"):
+            self.assertEqual((manager.home / name / "config.toml").read_text(), "# existing")
+
+    def test_legacy_install_keeps_existing_profile_and_shared_paths(self):
+        manager = self.manager
+        manager.data.mkdir()
+        manager.registry.write_text('{"profiles":["b"],"active":"b"}')
+        legacy = Manager(manager.home, manager.data)
+        self.assertEqual(legacy.profile_home("b"), manager.home / ".codex-b")
+        self.assertEqual(legacy.sessions, manager.home / ".codex" / "sessions")
+        self.assertEqual(legacy.profiles(), ["b"])
+
+    def test_new_account_shares_config_and_sessions_but_not_login(self):
+        manager = self.manager
+        created = manager.add("D")
+        manager.shared.joinpath("config.toml").write_text('model = "new"')
+        self.assertEqual(created.joinpath("config.toml").read_text(), 'model = "new"')
+        created.joinpath("sessions", "thread.jsonl").write_text("session")
+        self.assertTrue(manager.sessions.joinpath("thread.jsonl").exists())
+        created.joinpath("auth.json").write_text("{}")
+        self.assertFalse(manager.shared.joinpath("auth.json").exists())
+        self.assertEqual(manager.profiles(), ["d"])
+
+    def test_default_and_profile_name_validation(self):
+        manager = self.manager
+        manager.add("D")
+        manager.add("E")
+        manager.select("e")
+        self.assertEqual(manager.active(), "e")
+        manager.unregister("e")
+        self.assertEqual(manager.active(), "d")
+        self.assertTrue(manager.profile_home("e").exists())
+        for name in ("../a", "profile", "con", "a b"):
+            with self.assertRaises(ValueError):
+                manager.add(name)
+
+    def test_login_environment_is_scoped(self):
+        manager = self.manager
+        manager.add("d")
+        original = {"OPENAI_API_KEY": "inherited", "CODEX_HOME": "elsewhere", "Path": "system"}
+        env = manager.environment("d", original)
+        self.assertEqual(env["CODEX_HOME"], str(manager.profile_home("d")))
+        self.assertEqual(env["CODEX_SQLITE_HOME"], str(manager.shared))
+        self.assertEqual(env["Path"], "system")
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertEqual(original["CODEX_HOME"], "elsewhere")
+
+    def test_existing_config_and_auth_are_preserved_on_import(self):
+        manager = self.manager
+        previous = manager.profile_home("a")
+        previous.mkdir(parents=True)
+        previous.joinpath("auth.json").write_text('{"old":true}')
+        previous.joinpath("config.toml").write_text('model = "old"')
+        manager.add("a")
+        self.assertEqual(previous.joinpath("auth.json").read_text(), '{"old":true}')
+        self.assertTrue(previous.joinpath("config.toml").is_symlink())
+        old_configs = list(manager.data.glob("backups/*/a/config.toml"))
+        self.assertEqual([item.read_text() for item in old_configs], ['model = "old"'])
+
+    def test_resume_index_import_normalizes_old_home_without_changing_creator(self):
+        manager = self.manager
+        manager.add("a")
+        rollout = manager.sessions / "rollout.jsonl"
+        rollout.write_text("{}")
+        source = manager.profile_home("a") / "state_5.sqlite"
+        target = manager.shared / "state_5.sqlite"
+        for path in (source, target):
+            with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("create table threads (id text primary key, rollout_path text, "
+                             "creator_account_id text, updated_at integer)")
+        with contextlib.closing(sqlite3.connect(source)) as conn, conn:
+            conn.execute("insert into threads values (?, ?, ?, ?)",
+                         ("session", str(manager.profile_home("a") / "sessions" / rollout.name), "original", 1))
+        merge_index(target, [source], {manager.profile_home("a"): manager.session_root}, manager.data / "snapshot.db")
+        with contextlib.closing(sqlite3.connect(target)) as conn:
+            self.assertEqual(conn.execute("select rollout_path, creator_account_id from threads").fetchall(),
+                             [(str(rollout), "original")])
+
+    def test_history_merge_keeps_order_and_latest_thread_name(self):
+        path = self.manager.data
+        path.mkdir()
+        a, b = path / "a", path / "b"
+        a.write_text('{"id":"x","updated_at":"2025-01-01","thread_name":"old"}\n', encoding="utf-8")
+        b.write_text('{"id":"x","updated_at":"2025-02-01","thread_name":"new"}\n', encoding="utf-8")
+        merge_jsonl(a, [b], by_id=True)
+        self.assertIn('"new"', a.read_text())
+        self.assertNotIn('"old"', a.read_text())
+
+    def test_favorites_persist_and_can_be_updated_and_deleted(self):
+        manager = self.manager
+        manager.add("a")
+        project = manager.home / "案件 デモ"
+        project.mkdir()
+        saved = manager.save_favorite("制作案件", project, "a", "workspace-a", "個人用")
+        reopened = Manager(manager.home, manager.data)
+        self.assertEqual(reopened.favorites(), [saved])
+        changed = reopened.save_favorite("変更後", project, None, favorite_id=saved.id)
+        self.assertEqual(changed.id, saved.id)
+        self.assertEqual(reopened.favorites()[0].name, "変更後")
+        self.assertIsNone(reopened.favorites()[0].profile)
+        reopened.delete_favorite(saved.id)
+        self.assertEqual(reopened.favorites(), [])
+        self.assertTrue(project.is_dir())
+
+    def test_project_history_uses_exact_folder(self):
+        manager = self.manager
+        manager.base_layout()
+        root = manager.home / "案件 A"
+        other = manager.home / "案件 ABC"
+        with contextlib.closing(sqlite3.connect(manager.shared / "state_5.sqlite")) as db, db:
+            db.execute("create table threads(id, title, preview, cwd, updated_at, archived, rollout_path)")
+            db.executemany("insert into threads values (?, '', '', ?, 0, 0, '')",
+                           [("match", str(root).upper()), ("other", str(other)), ("child", str(root / "sub"))])
+        self.assertEqual([entry[0] for entry in manager.recent(folder=root)], ["match"])
+
+
+class WorkspaceTests(unittest.TestCase):
+    @staticmethod
+    def response(selected="personal", session="active"):
+        return {"activeSessionId": session, "sessions": [{
+            "sessionId": session, "selectedWorkspaceAccountId": selected, "workspaces": [
+                {"accountId": "personal", "kind": "personal"},
+                {"accountId": "business", "kind": "workspace", "name": "サンプル株式会社のワークスペース"},
+            ],
+        }]}
+
+    def test_personal_kind_beats_membership_in_an_organization(self):
+        result = {"activeSessionId": "active", "sessions": [{
+            "sessionId": "active", "selectedWorkspaceAccountId": "personal",
+            "workspaces": [{"accountId": "business", "kind": "workspace", "name": "サンプル株式会社のワークスペース"},
+                           {"accountId": "personal", "kind": "personal", "name": None}],
+        }]}
+        self.assertEqual(selected_workspace(result).label, "個人用ワークスペース")
+
+    def test_selected_organization_uses_the_official_name(self):
+        official = "サンプル株式会社のワークスペース"
+        result = {"activeSessionId": "active", "sessions": [
+            {"sessionId": "other", "selectedWorkspaceAccountId": "personal", "workspaces": [
+                {"accountId": "personal", "kind": "personal"}]},
+            {"sessionId": "active", "selectedWorkspaceAccountId": "business", "workspaces": [
+                {"accountId": "business", "kind": "workspace", "name": official}]},
+        ]}
+        workspace = selected_workspace(result)
+        self.assertEqual(workspace.label, official)
+        self.assertEqual(workspace.short_label, "サンプル")
+
+    def test_missing_selected_workspace_is_never_inferred(self):
+        result = {"activeSessionId": "active", "sessions": [{
+            "sessionId": "active", "selectedWorkspaceAccountId": "unknown",
+            "workspaces": [{"accountId": "personal", "kind": "personal"}],
+        }]}
+        self.assertIsNone(selected_workspace(result))
+
+    def test_switch_checks_membership_and_confirms_on_a_fresh_process(self):
+        manager = Manager()
+        first = Mock()
+        first.request.side_effect = [self.response(), self.response("business")]
+        fresh = Mock()
+        fresh.request.return_value = self.response("business")
+        manager.account_server = Mock(side_effect=[contextlib.nullcontext(first), contextlib.nullcontext(fresh)])
+        result = manager.switch_workspace("a", "active", "personal", "business")
+        self.assertEqual(result.current.account_id, "business")
+        first.request.assert_any_call("accountSession/switch", {
+            "sessionId": "active", "accountId": "business", "allowBrowserLogin": True,
+        }, timeout=30)
+
+    def test_switch_refuses_changed_login_or_unlisted_workspace(self):
+        for session, target in (("old", "business"), ("active", "unlisted")):
+            with self.subTest(session=session, target=target):
+                manager = Manager()
+                rpc = Mock()
+                rpc.request.return_value = self.response()
+                manager.account_server = Mock(return_value=contextlib.nullcontext(rpc))
+                with self.assertRaises(ValueError):
+                    manager.switch_workspace("a", session, "personal", target)
+                rpc.request.assert_called_once()
+
+    def test_switch_awaits_browser_sso_before_confirmation(self):
+        manager = Manager()
+        first = Mock()
+        first.request.side_effect = [self.response(), {"auth_url": "https://auth.openai.com/test",
+                                                      "login_id": "browser-login"}]
+        fresh = Mock()
+        fresh.request.return_value = self.response("business")
+        manager.account_server = Mock(side_effect=[contextlib.nullcontext(first), contextlib.nullcontext(fresh)])
+        opener = Mock()
+        result = manager.switch_workspace("a", "active", "personal", "business", open_login=opener)
+        opener.assert_called_once_with("https://auth.openai.com/test")
+        first.wait_for_login.assert_called_once_with("browser-login")
+        self.assertEqual(result.current.account_id, "business")
+
+    def test_active_workspace_and_options_are_separate(self):
+        available = account_workspaces(self.response())
+        self.assertEqual(available.current.account_id, "personal")
+        self.assertEqual([item.account_id for item in available.options], ["personal", "business"])
+
+    def test_usage_windows_keep_buckets_separate_and_preserve_unknown_values(self):
+        first = {"usedPercent": 100, "resetsAt": 1800000000, "windowDurationMins": 300}
+        second = {"usedPercent": 0, "resetsAt": None, "windowDurationMins": 10080}
+        windows = usage_windows({"rateLimits": {"primary": first},
+                                 "rateLimitsByLimitId": {"codex": {"primary": first, "secondary": second},
+                                                         "spark": {"primary": {"usedPercent": 35}}}})
+        self.assertEqual([(v.bucket, v.remaining, v.minutes, v.resets_at) for v in windows],
+                         [("codex", 0, 300, 1800000000), ("codex", 100, 10080, None),
+                          ("spark", 65, None, None)])
+        self.assertEqual(usage_windows({}), ())
+
+    def test_usage_rejects_a_snapshot_from_another_workspace(self):
+        manager = Manager()
+        rpc = Mock()
+        rpc.request.side_effect = [self.response(), {"accountId": "business", "rateLimits": {
+            "primary": {"usedPercent": 15}}}]
+        manager.account_server = Mock(return_value=contextlib.nullcontext(rpc))
+        self.assertIsNone(manager.account_usage("a", "personal"))
+
+
+class UsageDisplayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ui = runpy.run_path(str(Path(__file__).with_name("app.pyw")))
+
+    def test_remaining_color_thresholds_and_labels(self):
+        display = self.ui["remaining_display"]
+        self.assertEqual(display(0), ("0% · 上限", "critical"))
+        self.assertEqual(display(10), ("10% · わずか", "critical"))
+        self.assertEqual(display(30), ("30% · 少なめ", "low"))
+        self.assertEqual(display(31), ("31%", "healthy"))
+
+    def test_reset_countdown_boundaries_and_unknown_value(self):
+        display = self.ui["reset_display"]
+        now = 1800000000
+        self.assertEqual(display(None, now), ("未取得", "muted"))
+        self.assertEqual(display(now - 1, now), ("時刻経過 · 要更新", "muted"))
+        self.assertEqual(display(now + 15, now), ("あと1分", "soon"))
+        self.assertEqual(display(now + 3600, now), ("あと1時間", "soon"))
+        self.assertEqual(display(now + 86400, now), ("あと1日", "today"))
+        self.assertEqual(display(now + 90000, now), ("あと1日1時間", "normal"))
+
+
+if __name__ == "__main__":
+    unittest.main()

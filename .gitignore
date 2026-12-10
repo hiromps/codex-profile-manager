@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+auth.json
+favorites.json
+profiles.json
+runtime.txt
+config.toml
+*.config.toml
+*.sqlite*
+*.jsonl
+*.exe
+*.lnk
+/artifacts/
