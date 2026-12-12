@@ -181,6 +181,13 @@ class AccountServer:
             reply = self.receive(deadline)
             if reply.get("id") == self.request_id:
                 if "error" in reply or not isinstance(reply.get("result"), dict):
+                    details = reply.get("error") or {}
+                    data = details.get("data") if isinstance(details, dict) else None
+                    status = data.get("statusCode") if isinstance(data, dict) else None
+                    if status in (401, 500, 502, 503, 504):
+                        error = AccountRequestError("Codexの接続を確認してください。")
+                        error.category = "AUTH_EXPIRED" if status == 401 else "SERVICE_ERROR"
+                        raise error
                     raise AccountRequestError("Codexが処理を完了できませんでした。接続と認証状態を確認してください。")
                 return reply["result"]
             if reply.get("method") == "account/login/completed":
@@ -741,10 +748,17 @@ class Manager:
                 pass
         return ("接続済み" if logged else "未認証", identity)
 
+    def subscription_environment(self, name):
+        return {k: v for k, v in self.environment(name).items()
+                if not k.upper().startswith(("OPENAI_", "AZURE_OPENAI_", "CODEX_API_"))
+                and k.upper() not in ("CODEX_BASE_URL", "CHATGPT_BASE_URL")}
+
     @contextlib.contextmanager
-    def account_server(self, name):
+    def account_server(self, name, *, subscription=False):
+        flags = ["-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"'] if subscription else []
         with subprocess.Popen(
-            self.command(["app-server", "--listen", "stdio://"]), env=self.environment(name),
+            self.command([*flags, "app-server", "--listen", "stdio://"]),
+            env=self.subscription_environment(name) if subscription else self.environment(name),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
         ) as server:

@@ -53,3 +53,11 @@ Windowsへの導入手順と操作方法は、[日本語ガイド](README.ja.md)
 On Windows, run `python -m unittest -v` from the source directory. The shared-path tests use an NTFS temporary directory.
 
 [MIT License](LICENSE)
+
+## 2.0 preview — managed continuation
+
+Keep the full source folder together. Close the previous GUI after jobs finish, back up the manager data directory securely and run Setup.cmd from the new folder for installation or upgrade. The existing profile registry stays unchanged. Optional tray and Windows notifications require running `python -m pip install pystray pillow` with the installer interpreter before launch.
+
+Use 共有履歴 → 継続登録 only for a conversation you may send to the selected account and workspace. 継続管理 → 設定 enables monitoring (300 seconds by default), automatic resume, background mode and sign-in startup separately. All four default off. The account tab sets polling order (0 disables supervision). Manual resume sends a new read-only continuation request immediately, even with monitoring off. Pause and cancel affect queued work only. Closing in background mode hides the window. Use the tray menu to reopen or quit.
+
+CLI 0.177.1 help and experimental app-server schema were checked. Live subscription execution, Windows startup and tray delivery remain unverified. Managed runs use ChatGPT, no API key fallback, ignore user config and request read-only proposals. They still consume Codex usage. Verify your plan and disable paid overages separately. Existing interactive launches retain their own config. Local history is shared across profiles. There is no automatic transfer. Protect continuity.sqlite (paths, Git status, IDs, events). Only register trusted committed Git projects without project Codex config. WAIT survives restart. REVIEW requires checking the PID, account, Git state and original history before manual recovery. No file rollback or reconstruction of lost conversations. Back up a damaged database before moving it aside with all instances closed.

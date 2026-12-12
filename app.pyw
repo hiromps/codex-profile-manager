@@ -103,6 +103,13 @@ class App:
         root.minsize(870, 710)
         root.configure(background=BG)
         self.style()
+        from panel import Panel
+        import sqlite3
+        try:
+            self.panel = Panel(self) if "--smoke" not in sys.argv else None
+        except (sqlite3.Error, ValueError, TypeError):
+            self.panel = None
+            messagebox.showwarning("継続管理停止", "continuity.sqlite をバックアップし、破損やアクセス権を確認してください。")
         self.layout()
         self.refresh(preferred=manager.active())
         root.after(120, self.poll)
@@ -174,6 +181,8 @@ class App:
         tabs.pack(fill="x", pady=(0, 12))
         self.account_tab = self.button(tabs, "アカウント管理", lambda: self.show("accounts"))
         self.account_tab.pack(side="left", padx=(0, 7))
+        if self.panel:
+            self.button(tabs, "継続管理", self.panel.show).pack(side="right", padx=4)
         self.history_tab = self.button(tabs, "共有履歴", self.show_shared_history)
         self.history_tab.pack(side="left", padx=(0, 7))
         self.favorites_tab = self.button(tabs, "案件のお気に入り", lambda: self.show("favorites"))
@@ -490,6 +499,8 @@ class App:
         actions.pack(fill="x", pady=(11, 0))
         self.button(actions, "この案件で再開" if self.history_favorite else "選択中のアカウントで再開", self.resume,
                     style="Primary.TButton").pack(side="left", padx=(0, 8))
+        if self.panel and not self.history_favorite:
+            self.button(actions, "継続登録", self.panel.register).pack(side="left", padx=4)
         self.button(actions, "セッションIDをコピー", self.copy_id).pack(side="left")
         self.load_history()
 
@@ -828,6 +839,8 @@ class App:
                     self.banner.set("現在のワークスペースを再確認しています")
                     self.error(error)
                 else:
+                    if self.panel:
+                        self.panel.commands.put(("switch", (name,)))
                     self.auth_checked[name] = time.monotonic()
                     if ("status", name) in self.pending:
                         self.auth_recheck.add(name)
