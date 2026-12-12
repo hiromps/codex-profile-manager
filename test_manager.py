@@ -32,6 +32,13 @@ class ProfileTests(unittest.TestCase):
         for name in (".codex", ".codex-a", ".codex-b"):
             self.assertEqual((manager.home / name / "config.toml").read_text(), "# existing")
 
+    def test_switch_respects_manual_selection(self):
+        self.manager.add("personal")
+        self.manager.add("work")
+        self.manager.select("work")
+        self.assertFalse(self.manager.select("personal", expected="personal"))
+        self.assertEqual(self.manager.active(), "work")
+
     def test_profile_transfer_recreates_names_and_default_without_credentials(self):
         source = self.manager
         source.add("personal")

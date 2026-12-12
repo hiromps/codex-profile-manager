@@ -91,6 +91,9 @@ class Panel:
                 return
             if event == "secondary":
                 self.secondary = True
+            elif event == "default_changed":
+                old, target = name
+                self.app.refresh(target if self.app.selection() == old else None)
             elif event == "show":
                 self.root.deiconify()
                 self.show()
@@ -150,8 +153,11 @@ class Panel:
                 ("監視","自動再開（監視中のみ）","閉じても常駐","Windowsログイン時に起動"))):
             fields[key] = tk.BooleanVar(value=cfg[key])
             ttk.Checkbutton(frame, text=title, variable=fields[key]).grid(row=i,column=0,sticky="w")
+        fields["auto_switch"] = tk.BooleanVar(value=cfg["auto_switch"])
+        ttk.Checkbutton(frame, text="利用枠が0なら既定を自動切り替え（監視中のみ）",
+                        variable=fields["auto_switch"]).grid(row=4,column=0,columnspan=2,sticky="w")
         for i, (key, title) in enumerate(zip(("interval","days","retries"),
-                ("監視間隔 秒（60以上）","ログ保存日数","最大再試行回数（0～10）")), 4):
+                ("監視間隔 秒（60以上）","ログ保存日数","最大再試行回数（0～10）")), 5):
             fields[key] = tk.StringVar(value=cfg[key])
             ttk.Label(frame,text=title).grid(row=i,column=0)
             ttk.Entry(frame,textvariable=fields[key]).grid(row=i,column=1)
@@ -161,7 +167,7 @@ class Panel:
             ttk.Checkbutton(frame,text="通知 "+event,variable=alerts[event]).grid(row=i%8,column=2+i//8,sticky="w")
         def save():
             try:
-                values = {k:v.get() if i<4 else int(v.get()) for i,(k,v) in enumerate(fields.items())}
+                values = {k:v.get() if isinstance(v, tk.BooleanVar) else int(v.get()) for k,v in fields.items()}
                 if not (60<=values["interval"]<=86400 and 1<=values["days"]<=3650 and 0<=values["retries"]<=10):
                     raise ValueError()
                 if values["background"] and not self.tray:

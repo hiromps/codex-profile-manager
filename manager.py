@@ -667,13 +667,16 @@ class Manager:
                 self.save(state)
         return ProfileImport(tuple(added), tuple(skipped))
 
-    def select(self, name):
+    def select(self, name, *, expected=None):
         with self.lock():
             state = self.state()
+            if expected is not None and state["active"] != expected:
+                return False
             if name not in state["profiles"]:
                 raise ValueError("このアカウントは登録されていません。")
             state["active"] = name
             self.save(state)
+            return True
 
     def unregister(self, name):
         with self.lock():

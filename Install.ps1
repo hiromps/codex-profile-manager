@@ -46,6 +46,8 @@ if ($LASTEXITCODE -ne 0) {
 
 $state = Get-Content -Raw -LiteralPath (Join-Path $dataDir 'profiles.json') | ConvertFrom-Json
 $launcherDir = if ($state.layout -eq 2) { Join-Path $dataDir 'bin' } else { Join-Path $env:APPDATA 'npm' }
+$updateCommand = '@powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$manager = (Get-Content -Encoding UTF8 -LiteralPath (Join-Path $env:LOCALAPPDATA ''CodexProfileManager\runtime.txt''))[1]; & (Join-Path (Split-Path -LiteralPath $manager) ''Update.ps1'')"'
+[IO.File]::WriteAllText((Join-Path $launcherDir 'cpm-update.cmd'), $updateCommand + "`r`n", [Text.Encoding]::ASCII)
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $launcherDir }) -eq $null) {
     $segments = @($userPath, $launcherDir) | Where-Object { $_ }

@@ -11,7 +11,7 @@ from pathlib import Path
 from manager import account_workspaces, usage_windows
 
 FLAGS = sp.CREATE_NO_WINDOW
-DEFAULTS = dict(monitor=False, auto=False, background=False, startup=False,
+DEFAULTS = dict(monitor=False, auto=False, auto_switch=False, background=False, startup=False,
                 interval=300, retries=3, days=30, muted=[], profiles={})
 
 
@@ -170,6 +170,39 @@ class Engine:
                     self.log("利用枠回復", name)
             else:
                 self.log(state, name, level="WARNING")
+
+    def monitor_once(self, enabled):
+        active = self.manager.active() if self.cfg["auto_switch"] else None
+        for name in enabled:
+            previous = self.accounts.get(name, {})
+            due = previous.get("next", 0)
+            if name == active and previous:
+                due = previous["at"] + self.cfg["interval"]
+            if time.time() < due:
+                continue
+            info = probe(self.manager, name)
+            self.observe(name, info)
+            if name != active or info["state"] not in ("LIMIT_REACHED", "WAITING_RESET"):
+                return
+            options = self.cfg["profiles"]
+            for target in enabled:
+                if target == active:
+                    continue
+                self.reload()
+                if (not self.cfg["monitor"] or not self.cfg["auto_switch"]
+                        or options != self.cfg["profiles"] or self.manager.active() != active):
+                    return
+                candidate = probe(self.manager, target)
+                self.observe(target, candidate)
+                if candidate["state"] not in ("AVAILABLE", "LOW_QUOTA"):
+                    continue
+                self.reload()
+                if (self.cfg["monitor"] and self.cfg["auto_switch"] and options == self.cfg["profiles"]
+                        and self.manager.select(target, expected=active)):
+                    self.notify("default_changed", (active, target))
+                    self.log("自動切り替え", target)
+                return
+            return
 
     def register(self, name, sid):
         sid = str(uuid.UUID(sid))
@@ -331,10 +364,7 @@ def supervise(engine, commands, notices):
                 names = sorted(engine.manager.profiles(), key=lambda n: options.get(n, [100])[0])
                 enabled = [n for n in names if options.get(n, [100, True])[1]]
                 if cfg["monitor"]:
-                    for n in enabled:
-                        if time.time() >= engine.accounts.get(n, {}).get("next", 0):
-                            engine.observe(n, probe(engine.manager, n))
-                            break
+                    engine.monitor_once(enabled)
                 for job in engine.jobs():
                     if engine.running:
                         break

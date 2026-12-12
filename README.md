@@ -19,6 +19,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
 
 Open **Codex Profile Manager** from the Start menu or desktop, then add a profile and sign in. Open a new terminal to pick up the updated PATH. Keep the extracted folder in place because the shortcuts launch the app from it.
 
+## Update from GitHub
+
+Install Git for Windows, close the manager (including the tray) and profile terminals, then run `cpm-update` from any new terminal. Restart the app afterwards. This installs the latest commit on the official `main` branch, including changes that have not been tagged as releases.
+
+For older installations, update a clean main checkout with `git pull --ff-only` and run `Setup.cmd` once. ZIP users can run `Setup.cmd` from a fresh [main ZIP](https://github.com/hiromps/codex-profile-manager/archive/refs/heads/main.zip). The first ZIP update creates a Git checkout in `%LOCALAPPDATA%\CodexProfileManager\source` and redirects the shortcuts there. The original ZIP folder stays intact. Local edits or diverging commits in a checkout stop the update.
+
 ## Use
 
 - **Accounts** — Add a profile such as `work`, sign in with your browser or a device code, and select a default. The GUI currently uses Japanese labels.
@@ -61,3 +67,7 @@ Keep the full source folder together. Close the previous GUI after jobs finish, 
 Use 共有履歴 → 継続登録 only for a conversation you may send to the selected account and workspace. 継続管理 → 設定 enables monitoring (300 seconds by default), automatic resume, background mode and sign-in startup separately. All four default off. The account tab sets polling order (0 disables supervision). Manual resume sends a new read-only continuation request immediately, even with monitoring off. Pause and cancel affect queued work only. Closing in background mode hides the window. Use the tray menu to reopen or quit.
 
 CLI 0.177.1 help and experimental app-server schema were checked. Live subscription execution, Windows startup and tray delivery remain unverified. Managed runs use ChatGPT, no API key fallback, ignore user config and request read-only proposals. They still consume Codex usage. Verify your plan and disable paid overages separately. Existing interactive launches retain their own config. Local history is shared across profiles. There is no automatic transfer. Protect continuity.sqlite (paths, Git status, IDs, events). Only register trusted committed Git projects without project Codex config. WAIT survives restart. REVIEW requires checking the PID, account, Git state and original history before manual recovery. No file rollback or reconstruction of lost conversations. Back up a damaged database before moving it aside with all instances closed.
+
+### Automatic default profile switching
+
+In 継続管理 → 設定, enable 監視 and 利用枠が0なら既定を自動切り替え（監視中のみ） and save. Both default to off. When a monitored default profile has an exhausted quota window, the manager checks enabled profiles in ascending priority order (default 100, 0 excludes a profile). The first confirmed usable profile becomes the default for future `codex-profile` launches. If none qualify, the default stays unchanged. Running sessions, named launchers and registered jobs keep their original profiles.

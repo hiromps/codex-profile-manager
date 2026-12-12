@@ -25,6 +25,26 @@ class Tests(unittest.TestCase):
             self.e.register("local",self.sid)
         return self.e.jobs()[0]
 
+    def test_switch_by_priority(self):
+        self.m.active.return_value = "local"
+        self.e.cfg.update(monitor=True, auto_switch=True)
+        self.e.save()
+        with patch("continuity.probe", side_effect=[
+                dict(state="WAITING_RESET", reset=time.time()+3600),
+                dict(state="UNKNOWN"), dict(state="LOW_QUOTA")]):
+            self.e.monitor_once(["local", "unknown", "work", "last"])
+        self.m.select.assert_called_once_with("work", expected="local")
+
+    def test_switch_requires_limit_and_usable_target(self):
+        self.m.active.return_value = "local"
+        self.e.cfg.update(monitor=True, auto_switch=True)
+        self.e.save()
+        for state in ("NETWORK_ERROR", "LOW_QUOTA", "LIMIT_REACHED"):
+            self.e.accounts.clear()
+            with patch("continuity.probe", side_effect=[dict(state=state), dict(state="AUTH_EXPIRED")]):
+                self.e.monitor_once(["local", "work"])
+        self.m.select.assert_not_called()
+
     def test_quota(self):
         part = dict(usedPercent=100,resetsAt=time.time()+600)
         data = dict(rateLimits=dict(primary=part),ordinaryUsageAllowed=True)
