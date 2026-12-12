@@ -45,8 +45,8 @@ PERMISSION_FLAGS = {
 
 
 def session_args(mode, args):
-    if args and args[0] == "resume":
-        return ["resume", *PERMISSION_FLAGS[mode], *args[1:]]
+    if args and args[0] in ("resume", "fork"):
+        return [args[0], *PERMISSION_FLAGS[mode], *args[1:]]
     return [*PERMISSION_FLAGS[mode], *args]
 
 
@@ -499,6 +499,7 @@ class App:
         actions.pack(fill="x", pady=(11, 0))
         self.button(actions, "この案件で再開" if self.history_favorite else "選択中のアカウントで再開", self.resume,
                     style="Primary.TButton").pack(side="left", padx=(0, 8))
+        self.button(actions, "分岐して続ける", lambda: self.resume("fork")).pack(side="left", padx=4)
         if self.panel and not self.history_favorite:
             self.button(actions, "継続登録", self.panel.register).pack(side="left", padx=4)
         self.button(actions, "セッションIDをコピー", self.copy_id).pack(side="left")
@@ -530,17 +531,17 @@ class App:
             self.root.clipboard_append(choices[0])
             self.banner.set("セッションIDをコピーしました")
 
-    def resume(self):
+    def resume(self, operation="resume"):
         choices = self.tree.selection()
         if self.history_favorite and choices:
-            self.open_favorite(self.history_favorite, ["resume", choices[0]])
+            self.open_favorite(self.history_favorite, [operation, choices[0]])
             return
         name = self.selection()
         if not name or not choices:
             self.banner.set("左側のアカウントと再開するセッションを選択してください")
             return
         cwd = Path(self.records[choices[0]])
-        args = self.session_command(["resume", choices[0]])
+        args = self.session_command([operation, choices[0]])
         self.terminal(name, args, cwd=cwd if cwd.is_dir() else self.cwd, keep=True)
 
     def launch_selected(self):

@@ -139,6 +139,15 @@ class Panel:
         self.names = table("アカウント", "名前 プラン 組織 認証 状態 優先 枠 残量/使用 リセット 更新")
         self.jobs = table("セッション", "案件 ID 名前 状態 理由 予定 PID 回数 対処")
         self.events = table("履歴", "日時 種類 名前 ID 結果 詳細")
+        def copy_event_id():
+            selected = self.events.selection()
+            if selected:
+                sid = self.events.set(selected[0], "ID")
+                if sid:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(sid)
+        ttk.Button(self.events.master, text="選択した履歴のセッションIDをコピー",
+                   command=copy_event_id).pack()
         ttk.Button(self.names.master, text="選択したプロファイルの優先順位・有効設定",
                    command=self.profile).pack()
         for title, state in [("手動再開", "MANUAL"), ("一時停止", "PAUSED"), ("キャンセル", "CANCELLED")]:
@@ -179,6 +188,9 @@ class Panel:
                 tabs.select(0)
             except (ValueError, OSError):
                 messagebox.showerror("設定", "数値と自動起動の書き込み権限を確認してください")
+        fields["handoff"] = tk.BooleanVar(value=cfg["handoff"])
+        ttk.Checkbutton(frame, text="上限で停止したCLI会話を別アカウントで自動再開（履歴共有・作業フォルダー書込可）",
+                        variable=fields["handoff"]).grid(row=8,column=0,columnspan=4,sticky="w")
         ttk.Button(frame,text="設定を保存",command=save).grid(row=9,column=0)
         self.refresh()
 

@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import time
 import unittest
@@ -107,6 +108,98 @@ class Tests(unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual(self.e.jobs()[0]["state"],"DONE")
+
+    def handoff_job(self):
+        self.m.shared = self.m.sessions = self.m.data
+        self.m.profiles.return_value = ["b", "a", "c"]
+        self.e.cfg.update(monitor=True, auto=True, handoff=True, profiles={"a":[1, True]})
+        self.e.save()
+        now = int(time.time()) + 1
+        path = self.m.data / "session.jsonl"
+        meta = dict(id=self.sid, source="cli", cwd=str(self.m.data), creator_account_id="org")
+        end = dict(type="task_complete", completed_at=now,
+                   error=dict(codex_error_info="usage_limit_exceeded"))
+        path.write_text(json.dumps(dict(type="session_meta", payload=meta)) + "\n" +
+                        json.dumps(dict(type="event_msg", payload=end)))
+        self.assertIsNone(c.stopped_turn(path, self.sid, now+1))
+        db = c.sqlite3.connect(self.m.data / "state_5.sqlite")
+        db.execute("CREATE TABLE threads(id,cwd,rollout_path,archived,updated_at)")
+        db.execute("INSERT INTO threads VALUES(?,?,?,0,?)",(self.sid,str(self.m.data),str(path),now))
+        db.commit()
+        db.close()
+        with patch("continuity.owner",return_value="b"), patch("continuity.snapshot",return_value="clean"):
+            for _ in range(2):
+                self.e.next_scan = 0
+                self.e.discover(self.m.profiles(), self.m.profiles())
+        self.assertEqual(len(self.e.jobs()),1)
+        self.e.db.execute("UPDATE jobs SET due=0")
+        return self.e.jobs()[0]
+
+    def test_handoff_non_default_once(self):
+        job = self.handoff_job()
+        self.m.active.return_value = "a"
+        with patch("continuity.probe",return_value=dict(self.account,workspace="other")), \
+             patch("continuity.snapshot",return_value="clean"), patch("continuity.ProcessGroup"), \
+             patch("continuity.threading.Thread"), patch("continuity.sp.Popen",return_value=Mock(pid=42)) as run:
+            self.e.start(job)
+            self.e.start(job)
+            run.assert_called_once()
+            self.m.subscription_environment.assert_called_once_with("a")
+            args = self.m.command.call_args.args[0]
+            self.assertIn("resume",args)
+            self.assertIn(self.sid,args)
+            self.assertIn("workspace-write",args)
+            self.m.select.assert_not_called()
+
+    def test_handoff_no_other_workspace(self):
+        job = self.handoff_job()
+        with patch("continuity.probe",return_value=self.account), patch("continuity.sp.Popen") as run:
+            self.e.start(job)
+            run.assert_not_called()
+            self.assertEqual(self.e.jobs()[0]["state"],"WAIT")
+
+    def test_handoff_locked_forks_once(self):
+        job = self.handoff_job()
+        child = str(uuid.uuid4())
+        events = json.dumps(dict(type="thread.started", thread_id=child)) + '\n{"type":"turn.completed"}\n'
+        proc = Mock(pid=42, stdout=io.BytesIO(events.encode()))
+        proc.wait.return_value = 0
+        self.m.guard_resume.side_effect = c.ConversationLocked()
+        with patch("continuity.probe",return_value=dict(self.account,workspace="other")), \
+             patch("continuity.snapshot",return_value="clean"), patch("continuity.ProcessGroup"), \
+             patch("continuity.sp.Popen",return_value=proc) as run:
+            self.e.start(job)
+            self.e.start(job)
+            run.assert_called_once()
+            args = self.m.command.call_args.args[0]
+            self.assertEqual(args[-4:-1], ["fork","--json",self.sid])
+            for _ in range(60):
+                if not self.e.running:
+                    break
+                time.sleep(.05)
+            result = self.e.jobs()[0]
+            self.assertEqual(result["state"],"DONE")
+            self.assertIn(child,result["reason"])
+            self.assertEqual(result["sid"],self.sid)
+
+    def test_completed_fork_does_not_repeat_when_only_files_change(self):
+        self.handoff_job()
+        previous = json.dumps(dict(rollout="same",digest="before"))
+        self.e.db.execute("UPDATE jobs SET state='DONE',git=?", (previous,))
+        self.e.next_scan = 0
+        current = json.dumps(dict(rollout="same",digest="after"))
+        with patch("continuity.owner",return_value="b"), patch("continuity.snapshot",return_value=current):
+            self.e.discover(self.m.profiles(),self.m.profiles())
+        self.assertEqual(self.e.jobs()[0]["state"],"DONE")
+
+    def test_handoff_locked_and_changed(self):
+        job = self.handoff_job()
+        with patch("continuity.probe",return_value=dict(self.account,workspace="other")), \
+             patch("continuity.snapshot",return_value="changed"), patch("continuity.sp.Popen") as run:
+            self.m.guard_resume.side_effect = c.ConversationLocked()
+            self.e.start(job)
+            self.assertEqual(self.e.jobs()[0]["state"],"REVIEW")
+            run.assert_not_called()
 
     def test_notifications(self):
         self.e.notify = Mock()

@@ -1,5 +1,6 @@
 import contextlib
 import json
+import msvcrt
 import runpy
 import sqlite3
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from manager import Manager, account_workspaces, merge_index, merge_jsonl, selected_workspace, usage_windows
+from manager import ConversationLocked, Manager, account_workspaces, merge_index, merge_jsonl, selected_workspace, usage_windows
 
 
 class ProfileTests(unittest.TestCase):
@@ -17,6 +18,17 @@ class ProfileTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.manager = Manager(root / "home", root / "manager")
         self.manager.home.mkdir()
+
+    def test_shared_writer_lock_is_preserved(self):
+        self.manager.install()
+        sid = "01a26ad7-129e-71e0-9ed7-ae3d197021b4"
+        path = self.manager.shared / "thread-writer-locks" / (sid + ".lock")
+        with path.open("a+b") as lock:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            for _ in range(2):
+                with self.assertRaises(ConversationLocked):
+                    self.manager.guard_resume(["resume", sid], include_shared=True)
+        self.manager.guard_resume(["resume", sid], include_shared=True)
 
     def test_fresh_install_does_not_touch_existing_codex_homes(self):
         manager = self.manager
@@ -343,6 +355,8 @@ class UsageDisplayTests(unittest.TestCase):
     def test_gui_launch_arguments_support_permission_presets_and_resume(self):
         launch_args = self.ui["session_args"]
         self.assertEqual(launch_args("config", []), [])
+        self.assertEqual(launch_args("read-only", ["fork", "id"]),
+                         ["fork", "--sandbox", "read-only", "--ask-for-approval", "never", "id"])
         self.assertEqual(launch_args("read-only", []),
                          ["--sandbox", "read-only", "--ask-for-approval", "never"])
         self.assertEqual(launch_args("workspace-write", ["resume", "thread-id"]),

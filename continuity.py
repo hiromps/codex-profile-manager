@@ -1,5 +1,7 @@
 """Local, opt-in supervision of explicitly authorized history entries."""
+import base64
 import hashlib
+from contextlib import closing
 import json
 import sqlite3
 import subprocess as sp
@@ -8,11 +10,46 @@ import time
 import uuid
 from pathlib import Path
 
-from manager import account_workspaces, usage_windows
+from manager import ConversationLocked, account_workspaces, usage_windows, open_read
 
 FLAGS = sp.CREATE_NO_WINDOW
 DEFAULTS = dict(monitor=False, auto=False, auto_switch=False, background=False, startup=False,
-                interval=300, retries=3, days=30, muted=[], profiles={})
+                interval=300, retries=3, days=30, muted=[], profiles={}, handoff=False, since=0)
+
+
+def stopped_turn(path, sid, since):
+    with path.open("rb") as stream:
+        first = json.loads(stream.readline())
+        stream.seek(max(0, stream.seek(0, 2) - 65536))
+        last = json.loads(stream.read().rstrip().splitlines()[-1])
+    meta, end = first["payload"], last["payload"]
+    error = end.get("error") or {}
+    if (first["type"] == "session_meta" and meta["id"] == sid and meta["source"] == "cli"
+            and last["type"] == "event_msg" and end["type"] == "task_complete"
+            and end.get("completed_at", 0) >= since and isinstance(error, dict)
+            and (error.get("codex_error_info") == "usage_limit_exceeded"
+                 or error.get("message", "").lower().startswith("your workspace is out of credits"))):
+        return meta
+
+
+def owner(manager, names, meta):
+    matches = []
+    for name in names:
+        try:
+            tokens = json.loads((manager.profile_home(name) / "auth.json").read_bytes())["tokens"]
+            body = tokens["id_token"].split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(body + "==="))["https://api.openai.com/auth"]
+            if (meta.get("creator_account_id") and meta.get("creator_user_id")
+                    and tokens["account_id"] == meta["creator_account_id"]
+                    and claims["chatgpt_user_id"] == meta["creator_user_id"]):
+                matches.append(name)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
+def handoff_enabled(cfg):
+    return all(cfg[k] for k in ("monitor", "auto", "handoff", "since"))
 
 
 def classify(result):
@@ -79,7 +116,7 @@ def snapshot(folder, rollout, sid):
     for parent in (path.resolve(), *path.resolve().parents):
         if (parent / ".codex/config.toml").exists():
             raise ValueError()
-        if parent == root:
+        if parent.samefile(root):
             break
     lock = path / git("rev-parse", "--git-path", "index.lock").decode().strip()
     if lock.exists():
@@ -131,6 +168,7 @@ class Engine:
         """)
         self.accounts = {}
         self.running = {}
+        self.next_scan = 0
 
         self.notify = lambda event, name: None
         self.reload()
@@ -140,6 +178,10 @@ class Engine:
         self.cfg = DEFAULTS | (json.loads(row[0]) if row else {"profiles": {}})
 
     def save(self):
+        if not (self.cfg["monitor"] and self.cfg["auto"] and self.cfg["handoff"]):
+            self.cfg["since"] = 0
+        elif not self.cfg["since"]:
+            self.cfg["since"] = time.time()
         self.db.execute("REPLACE INTO settings VALUES(1,?)", (json.dumps(self.cfg),))
 
     def jobs(self):
@@ -204,6 +246,70 @@ class Engine:
                 return
             return
 
+    def discover(self, names, enabled):
+        if not handoff_enabled(self.cfg) or time.time() < self.next_scan:
+            return
+        self.next_scan = time.time() + 5
+        index = self.manager.shared / "state_5.sqlite"
+        if not index.exists():
+            return
+        since = max(self.cfg["since"], getattr(self, "scan_from", 0))
+        scanned_at = time.time()
+        with closing(open_read(index)) as db:
+            rows = db.execute("SELECT id,cwd,rollout_path FROM threads WHERE archived=0 AND updated_at>=?",
+                              (int(since),)).fetchall()
+        for sid, folder, rollout in rows:
+            existing = self.db.execute("SELECT state,git FROM jobs WHERE sid=?", (sid,)).fetchone()
+            if existing and existing["state"] != "DONE":
+                continue
+            try:
+                path = Path(rollout).resolve()
+                if not path.is_relative_to(self.manager.sessions.resolve()) or str(uuid.UUID(sid)) != sid:
+                    continue
+                meta = stopped_turn(path, sid, since)
+                if not meta or not Path(folder).samefile(meta["cwd"]):
+                    continue
+                source = owner(self.manager, names, meta)
+                if source not in enabled:
+                    continue
+                git = snapshot(folder, rollout, sid)
+                # A fork leaves the failed parent turn intact even when it edits the project.
+                if existing and json.loads(existing["git"])["rollout"] == json.loads(git)["rollout"]:
+                    continue
+                if not stopped_turn(path, sid, since):
+                    continue
+            except (ValueError, OSError, IndexError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+                continue
+            self.db.execute("""INSERT INTO jobs(sid,checkpoint,created,profile,workspace,identity,
+              folder,rollout,state,reason,due,git) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(sid) DO UPDATE SET checkpoint=excluded.checkpoint,created=excluded.created,
+              profile=excluded.profile,workspace=excluded.workspace,identity='',folder=excluded.folder,
+              rollout=excluded.rollout,state='WAIT',reason=excluded.reason,due=excluded.due,
+              git=excluded.git,tries=0,code=NULL,error=NULL WHERE jobs.state='DONE'""",
+              (sid, "handoff:" + source, time.time(), source, meta["creator_account_id"], "",
+               folder, rollout, "WAIT", "別アカウントを確認", time.time()+3, git))
+            self.log("利用上限を検知", source, sid)
+        self.scan_from = scanned_at - 60
+
+    def choose_target(self, job):
+        source = job["checkpoint"].split(":", 1)[1]
+        options = self.cfg["profiles"]
+        names = sorted(self.manager.profiles(), key=lambda n: options.get(n, [100])[0])
+        if not handoff_enabled(self.cfg) or source not in names or not options.get(source, [100])[0]:
+            raise ValueError()
+        for name in names:
+            if name == source or not options.get(name, [100])[0]:
+                continue
+            info = probe(self.manager, name)
+            self.observe(name, info)
+            if info["state"] not in ("AVAILABLE", "LOW_QUOTA") or info["workspace"] == job["workspace"]:
+                continue
+            self.reload()
+            if not handoff_enabled(self.cfg) or options != self.cfg["profiles"]:
+                raise ValueError()
+            return name, info
+        return None
+
     def register(self, name, sid):
         sid = str(uuid.UUID(sid))
         a = inspect_account(self.manager, name)
@@ -234,8 +340,20 @@ class Engine:
             self.manager.resolve(name)
             if str(uuid.UUID(sid)) != sid:
                 raise ValueError()
-            a = probe(self.manager, name)
-            self.observe(name, a)
+            handoff = job["checkpoint"].startswith("handoff:")
+            if handoff:
+                settings = self.cfg.copy()
+                target = self.choose_target(job)
+                if not target:
+                    self.db.execute("UPDATE jobs SET state='WAIT',reason=?,due=? WHERE sid=?",
+                                    ("候補待ち", time.time()+self.cfg["interval"], sid))
+                    return
+                name, a = target
+                job = dict(job, profile=name, workspace=a["workspace"], identity=a["key"])
+                self.manager.resolve(name)
+            else:
+                a = probe(self.manager, name)
+                self.observe(name, a)
             if a["state"] in ("NETWORK_ERROR", "SERVICE_ERROR") and job["tries"] < self.cfg["retries"]:
                 self.db.execute("UPDATE jobs SET state='WAIT',reason=?,tries=tries+1,due=? WHERE sid=?",
                                 (a["state"], time.time()+self.cfg["interval"]*2**job["tries"], sid))
@@ -249,12 +367,26 @@ class Engine:
                 return
             if a["state"] not in ("AVAILABLE", "LOW_QUOTA"):
                 raise ValueError()
-            self.manager.guard_resume(["resume", sid])
+            operation = "resume"
+            if handoff:
+                try:
+                    self.manager.guard_resume(["resume", sid], include_shared=True)
+                except ConversationLocked:
+                    operation = "fork"
+                    job["forked"] = True
+            else:
+                self.manager.guard_resume(["resume", sid])
             if snapshot(job["folder"], job["rollout"], sid) != job["git"]:
                 raise ValueError()
             args = ["-c", "forced_chatgpt_workspace_id=" + json.dumps(job["workspace"]),"-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
-                    "exec", "--ignore-user-config", "--sandbox", "read-only", "resume",
+                    "exec", "--ignore-user-config", "--sandbox", "read-only", operation,
                     "--json", sid, "直前の依頼の未完了部分を読み取り専用で続け、変更案を報告してください。外部操作は禁止です。"]
+            if handoff:
+                self.reload()
+                if not handoff_enabled(self.cfg) or self.cfg != settings:
+                    raise ValueError()
+                args[args.index("read-only")] = "workspace-write"
+                args[-1] = "利用上限で中断した直前の依頼を続けてください。作業状態を確認し、完了済みの操作を重複実行しないでください。"
             proc = sp.Popen(self.manager.command(args), cwd=job["folder"],
                             env=self.manager.subscription_environment(name), creationflags=FLAGS,
                             stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
@@ -266,9 +398,9 @@ class Engine:
         except Exception:
             group = None
         self.running[sid] = proc
-        self.db.execute("UPDATE jobs SET state='RUNNING',pid=?,tries=tries+1 WHERE sid=?",
-                        (proc.pid, sid))
-        self.log("再開開始", name, sid)
+        self.db.execute("UPDATE jobs SET state='RUNNING',reason='',profile=?,pid=?,tries=tries+1 WHERE sid=?",
+                        (name, proc.pid, sid))
+        self.log("分岐開始" if operation == "fork" else "再開開始", name, sid)
         threading.Thread(target=self.watch, args=(proc, job, group), daemon=True).start()
 
     def fail(self, job, reason):
@@ -277,17 +409,26 @@ class Engine:
 
     def watch(self, proc, job, group):
         success = False
+        child = None
+        forked = "forked" in job.keys() and job["forked"]
         with proc.stdout:
             for line in proc.stdout:
                 try:
-                    success = success or json.loads(line).get("type") == "turn.completed"
-                except (ValueError, AttributeError):
+                    event = json.loads(line)
+                    if forked and event.get("type") == "thread.started":
+                        child = str(uuid.UUID(event.get("thread_id", "")))
+                    success = success or event.get("type") == "turn.completed"
+                except (ValueError, AttributeError, TypeError):
                     continue
         code = proc.wait()
         sid, name = job["sid"], job["profile"]
         worker = Engine(self.manager)
         worker.notify = self.notify
         try:
+            if forked:
+                if not child or child == sid:
+                    raise ValueError()
+                worker.log("分岐先", name, child)
             if group is None:
                 raise ValueError()
             deadline = time.monotonic() + 30
@@ -296,9 +437,13 @@ class Engine:
                     raise TimeoutError()
                 time.sleep(0.5)
             state, reason, due = "DONE", "正常終了", 0
+            if forked:
+                reason = "分岐先 " + child
             before = snapshot(job["folder"], job["rollout"], sid)
             time.sleep(1)
             if before != snapshot(job["folder"], job["rollout"], sid):
+                raise ValueError()
+            if (code or not success) and job["checkpoint"].startswith("handoff:"):
                 raise ValueError()
             if code or not success:
                 a = inspect_account(self.manager, name)
@@ -364,6 +509,7 @@ def supervise(engine, commands, notices):
                 names = sorted(engine.manager.profiles(), key=lambda n: options.get(n, [100])[0])
                 enabled = [n for n in names if options.get(n, [100, True])[1]]
                 if cfg["monitor"]:
+                    engine.discover(names, enabled)
                     engine.monitor_once(enabled)
                 for job in engine.jobs():
                     if engine.running:
@@ -375,7 +521,10 @@ def supervise(engine, commands, notices):
                         engine.fail(job, "プロファイルを確認してください")
                     elif name in enabled and job["due"] <= time.time() and (
                             job["state"] == "MANUAL" or cfg["monitor"] and cfg["auto"]):
-                        if job["state"] == "WAIT" and engine.accounts.get(name, {}).get("reset",0) > time.time():
+                        if job["checkpoint"].startswith("handoff:"):
+                            if not handoff_enabled(cfg):
+                                continue
+                        elif job["state"] == "WAIT" and engine.accounts.get(name, {}).get("reset",0) > time.time():
                             continue
                         engine.start(job)
                         break

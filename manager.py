@@ -381,6 +381,10 @@ def copy_missing(source, destination):
                 pass
 
 
+class ConversationLocked(ValueError):
+    """A Codex process holds the session writer lock."""
+
+
 class Manager:
     def __init__(self, home=None, data=None, shims=None):
         self.home = home or Path.home()
@@ -480,7 +484,7 @@ class Manager:
                 pending.append(key)
         return pending
 
-    def guard_resume(self, args):
+    def guard_resume(self, args, *, include_shared=False):
         if "resume" not in args:
             return
         thread_id = None
@@ -494,13 +498,18 @@ class Manager:
             return
         common = self.shared / "thread-writer-locks"
         homes = [self.session_root, *(self.profile_home(name) for name in self.profiles())]
+        if include_shared:
+            homes.append(self.shared)
         for home in homes:
             directory = home / "thread-writer-locks"
-            if same_path(directory, common):
+            if not include_shared and same_path(directory, common):
                 continue
             try:
                 with (directory / (thread_id + ".lock")).open("r+b") as lock:
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    except PermissionError as error:
+                        raise ConversationLocked("会話は使用中です。共有履歴から分岐できます。") from error
                     msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
             except FileNotFoundError:
                 continue
