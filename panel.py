@@ -111,6 +111,17 @@ class Panel:
                 self.tray.notify(name, event)
         self.root.after(500, self.poll)
 
+    def open_running(self):
+        running = next((j for j in self.engine.jobs() if j["state"] == "RUNNING"), None)
+        if running:
+            self.app.open_progress(running["sid"], follow=True)
+        else:
+            self.show()
+            self.tabs.select(self.jobs.master)
+            self.window.update_idletasks()
+            self.refresh(schedule=False)
+            self.jobs.focus_set()
+
     def show(self):
         if self.window and self.window.winfo_exists():
             self.window.deiconify()
@@ -122,12 +133,15 @@ class Panel:
         w.protocol("WM_DELETE_WINDOW", w.withdraw)
         self.summary = ttk.Label(w, padding=12)
         self.summary.pack()
-        tabs = ttk.Notebook(w)
+        tabs = self.tabs = ttk.Notebook(w)
         tabs.pack(fill="both", expand=True)
-        def table(title, columns):
+        def table(title, columns, *, actions=False):
             frame = ttk.Frame(tabs)
             tabs.add(frame, text=title)
-            tree = ttk.Treeview(frame, columns=columns.split(), show="headings")
+            if actions:
+                bar = ttk.Frame(frame, padding=(6, 5))
+                bar.pack(side="bottom", fill="x")
+            tree = ttk.Treeview(frame, columns=columns.split(), show="headings", selectmode="browse")
             scroll = ttk.Scrollbar(frame, command=tree.yview)
             scroll.pack(side="right", fill="y")
             tree.configure(yscrollcommand=scroll.set)
@@ -135,10 +149,10 @@ class Panel:
             for col in tree["columns"]:
                 tree.heading(col, text=col)
                 tree.column(col, width=95, minwidth=35)
-            return tree
+            return (tree, bar) if actions else tree
         self.names = table("アカウント", "名前 プラン 組織 認証 状態 優先 枠 残量/使用 リセット 更新")
-        self.jobs = table("セッション", "案件 ID 名前 状態 理由 予定 PID 回数 対処")
-        self.events = table("履歴", "日時 種類 名前 ID 結果 詳細")
+        self.jobs, job_bar = table("セッション", "案件 ID 名前 状態 理由 予定 PID 回数 対処", actions=True)
+        self.events, event_bar = table("履歴", "日時 種類 名前 ID 結果 詳細", actions=True)
         def copy_event_id():
             selected = self.events.selection()
             if selected:
@@ -146,14 +160,22 @@ class Panel:
                 if sid:
                     self.root.clipboard_clear()
                     self.root.clipboard_append(sid)
-        ttk.Button(self.events.master, text="選択した履歴のセッションIDをコピー",
-                   command=copy_event_id).pack()
+        def view_selected(tree):
+            selected = tree.selection()
+            sid = tree.set(selected[0], "ID") if selected else None
+            self.app.open_progress(sid, follow=tree is self.jobs)
+
+        for tree, bar in ((self.jobs, job_bar), (self.events, event_bar)):
+            ttk.Button(bar, text="ライブ進捗を開く", style="Primary.TButton",
+                       command=lambda t=tree: view_selected(t)).pack(side="left", padx=(0, 10))
+        ttk.Button(event_bar, text="選択した履歴のセッションIDをコピー",
+                   command=copy_event_id).pack(side="left")
         ttk.Button(self.names.master, text="選択したプロファイルの優先順位・有効設定",
                    command=self.profile).pack()
         for title, state in [("手動再開", "MANUAL"), ("一時停止", "PAUSED"), ("キャンセル", "CANCELLED")]:
-            ttk.Button(self.jobs.master, text=title, command=lambda s=state:
+            ttk.Button(job_bar, text=title, command=lambda s=state:
                        self.jobs.selection() and self.commands.put(("action", (self.jobs.selection()[0], s)))).pack(side="left")
-        ttk.Label(self.jobs.master, text="実行中は終了まで待機します").pack()
+        ttk.Label(job_bar, text="実行中は終了まで待機します").pack(side="left", padx=8)
         frame = ttk.Frame(tabs, padding=12)
         tabs.add(frame, text="設定")
         cfg = self.engine.cfg
@@ -205,8 +227,9 @@ class Panel:
                 self.engine.cfg["profiles"][name] = [rank, bool(rank)]
                 self.engine.save()
 
-    def refresh(self):
-        self.root.after(3000, self.refresh)
+    def refresh(self, schedule=True):
+        if schedule:
+            self.root.after(3000, self.refresh)
         if not self.window.winfo_viewable():
             return
         cfg, jobs = self.engine.cfg, self.engine.jobs()
@@ -239,7 +262,7 @@ class Panel:
         update(self.names,rows)
         update(self.jobs,[(j["sid"],(Path(j["folder"]).name,j["sid"],j["profile"],j["state"],j["reason"],
             stamp(j["due"]),j["pid"] or "-",j["tries"],j["error"] or "")) for j in jobs])
-        update(self.events,[(str(i),(stamp(e["at"]),e["event"],e["profile"],e["sid"],e["result"],e["summary"]))
-            for i,e in enumerate(self.engine.db.execute("SELECT * FROM events ORDER BY at DESC LIMIT 200"))])
+        update(self.events,[(str(e["rowid"]),(stamp(e["at"]),e["event"],e["profile"],e["sid"],e["result"],e["summary"]))
+            for e in self.engine.db.execute("SELECT rowid,* FROM events ORDER BY at DESC LIMIT 200")])
         waiting = sum(j["state"]=="WAIT" for j in jobs)
         self.summary.configure(text=f"登録 {len(profiles)}   利用可能 {available}   実行 {len(running)}   待機 {waiting}   次回 {stamp(min(resets,default=None))}   監視 {cfg['monitor']}   自動再開 {cfg['auto']}")

@@ -36,7 +36,16 @@ def reverse_records(stream):
         yield json.loads(tail)
 
 
-def stopped_turn(path, sid, since):
+def shared_rollout(sessions, rollout):
+    """Resolve junctions and compare actual directories, including Windows extended paths."""
+    path = Path(rollout).resolve(strict=True)
+    root = sessions.resolve(strict=True)
+    if path.is_relative_to(root) or any(parent.samefile(root) for parent in path.parents):
+        return path
+    raise ValueError("History is outside shared sessions")
+
+
+def stopped_turn(path, sid, since, *, source="cli"):
     with path.open("rb") as stream:
         first = json.loads(stream.readline())
         # Commands can finish after task_complete. Never cross a newer turn.
@@ -55,7 +64,7 @@ def stopped_turn(path, sid, since):
             return None
     meta, end = first["payload"], last["payload"]
     error = end.get("error") or {}
-    if (first["type"] == "session_meta" and meta["id"] == sid and meta["source"] == "cli"
+    if (first["type"] == "session_meta" and meta["id"] == sid and meta["source"] == source
             and (not trailing or trailing == {end.get("turn_id")})
             and end.get("completed_at", 0) >= since and isinstance(error, dict)
             and (error.get("codex_error_info") == "usage_limit_exceeded"
@@ -287,33 +296,42 @@ class Engine:
         since = max(self.cfg["since"], getattr(self, "scan_from", 0))
         scanned_at = time.time()
         with closing(open_read(index)) as db:
-            rows = db.execute("""SELECT id,cwd,rollout_path FROM threads
-                              WHERE archived=0 AND source='cli' AND updated_at>=?""", (int(since),)).fetchall()
+            rows = db.execute("""SELECT id,cwd,rollout_path,source FROM threads
+                              WHERE archived=0 AND source IN ('cli','exec') AND updated_at>=?""",
+                              (int(since),)).fetchall()
             forks = db.execute("""SELECT created_at,rollout_path FROM threads
-                               WHERE source='cli' AND created_at>=?""", (int(since),)).fetchall()
+                               WHERE source IN ('cli','exec') AND created_at>=?""", (int(since),)).fetchall()
         # A user may already have continued an interrupted session in another CLI.
         continued = {}
         for created, file in forks:
             try:
-                path = Path(file).resolve()
-                if not path.is_relative_to(self.manager.sessions.resolve()):
-                    continue
+                path = shared_rollout(self.manager.sessions, file)
                 with path.open("rb") as stream:
                     parent = json.loads(stream.readline())["payload"].get("forked_from_id")
                 if parent:
                     continued[parent] = max(created, continued.get(parent, 0))
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 continue
-        for sid, folder, rollout in rows:
-            existing = self.db.execute("SELECT state,git FROM jobs WHERE sid=?", (sid,)).fetchone()
+        for sid, folder, rollout, origin in rows:
+            existing = self.db.execute("SELECT state,git,checkpoint FROM jobs WHERE sid=?", (sid,)).fetchone()
             if existing and existing["state"] != "DONE":
                 continue
+            # exec fork retains its origin even after the user opens it in the CLI.
+            # Never opt unrelated scripts or manual read-only jobs into YOLO.
+            if origin == "exec":
+                if existing:
+                    if not existing["checkpoint"].startswith("handoff:"):
+                        continue
+                elif not self.db.execute("""SELECT 1 FROM events WHERE event='分岐先' AND sid=?
+                        UNION ALL SELECT 1 FROM jobs WHERE checkpoint LIKE 'handoff:%' AND reason=? LIMIT 1""",
+                        (sid, "分岐先 " + sid)).fetchone():
+                    continue
             try:
-                path = Path(rollout).resolve()
-                if not path.is_relative_to(self.manager.sessions.resolve()) or str(uuid.UUID(sid)) != sid:
+                path = shared_rollout(self.manager.sessions, rollout)
+                if str(uuid.UUID(sid)) != sid:
                     continue
                 cutoff = max(since, continued.get(sid, 0) + 1)
-                meta = stopped_turn(path, sid, cutoff)
+                meta = stopped_turn(path, sid, cutoff, source=origin)
                 if not meta or not Path(folder).samefile(meta["cwd"]):
                     continue
                 source = owner(self.manager, names, meta)
@@ -323,7 +341,7 @@ class Engine:
                 # A fork leaves the failed parent turn intact even when it edits the project.
                 if existing and json.loads(existing["git"])["rollout"] == json.loads(git)["rollout"]:
                     continue
-                if not stopped_turn(path, sid, cutoff):
+                if not stopped_turn(path, sid, cutoff, source=origin):
                     continue
             except (ValueError, OSError, IndexError, KeyError, TypeError, AttributeError, sp.SubprocessError):
                 continue

@@ -5,7 +5,7 @@
 A Windows desktop app for signing in to multiple ChatGPT accounts, switching workspaces, and sharing local Codex CLI settings and sessions across profiles. This is an independent project.
 
 > [!WARNING]
-> **v0.3.0 starts the GUI in YOLO mode.** This disables sandboxing and approval prompts. Choose a different preset under **起動時の権限** before launching an interactive session if needed. Automatic cross-account handoffs always run in YOLO mode and can send history and code to another workspace. If you enabled handoffs in an earlier build, that setting carries over. Review it before upgrading.
+> **The GUI starts in YOLO mode.** This disables sandboxing and approval prompts. Choose a different preset under **起動時の権限** before launching an interactive session if needed. Automatic cross-account handoffs always run in YOLO mode and can send history and code to another workspace. If you enabled handoffs in an earlier build, that setting carries over. Review it before upgrading.
 
 ## Install on Windows
 
@@ -77,7 +77,13 @@ In **継続管理 → 設定**, enable **監視**, **自動再開** and **上限
 
 With **引き継ぎ先は利用枠の残量が最大のプロファイルを選ぶ** enabled, the manager compares each candidate's lowest remaining percentage across usage windows. It selects the highest value above 20%, using priority to break ties. If none qualify, it waits and checks again at the monitoring interval.
 
-To view a registered job from the source directory, replace `JOB_ID` with the session ID from **継続管理 → セッション** and run `pythonw .\live_session.pyw JOB_ID`. The read-only window shows messages and command status from that job's own history. For a separate fork, use the new ID in shared history.
+The monitor can detect a new quota error in a fork created by an automatic handoff. Unrelated `exec` sessions remain excluded.
+
+### View live progress
+
+Click **ライブ進捗を開く** on the left of the main window or open **Codex Live Progress** from the Windows Start menu to see the running job. The viewer follows an automatic fork. When idle, the main window button opens the session list.
+
+To inspect a specific conversation, select a row in **共有履歴**, **継続管理 → セッション** or **継続管理 → 履歴**, then click **ライブ進捗を開く**. The read-only window shows messages and command status. Closing it leaves the job running. From the source directory, run `pythonw .\live_session.pyw --running` or replace `--running` with a session ID.
 
 ### Automatic default profile switching
 

@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -170,6 +171,8 @@ class App:
         self.listbox.pack(fill="both", expand=True, pady=(12, 10))
         self.listbox.bind("<<ListboxSelect>>", lambda _: self.render_selection())
         self.listbox.bind("<Double-1>", lambda _: self.launch_selected())
+        if self.panel:
+            self.button(left, "ライブ進捗を開く", self.panel.open_running).pack(fill="x", pady=(0, 8))
         self.button(left, "＋ アカウントを追加", self.add).pack(fill="x")
         transfer = tk.Frame(left, bg=PANEL)
         transfer.pack(fill="x", pady=(8, 0))
@@ -481,6 +484,8 @@ class App:
         entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         entry.bind("<Return>", lambda _: self.load_history())
         self.button(search, "検索・更新", self.load_history).pack(side="right")
+        self.button(search, "ライブ進捗を開く", lambda: self.open_progress(
+            next(iter(self.tree.selection()), None))).pack(side="right", padx=(0, 8))
         table = tk.Frame(panel, bg=PANEL)
         table.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(table, columns=("title", "time", "folder"), show="headings",
@@ -524,6 +529,19 @@ class App:
             self.error(err)
             return
         self.banner.set(f"{len(self.records):,} 件のローカルセッション")
+
+    def open_progress(self, sid, *, follow=False):
+        if not sid:
+            messagebox.showinfo("ライブ進捗", "セッションIDのある行を選択してください。", parent=self.root)
+            return
+        try:
+            command = [str(Path(sys.executable).with_name("pythonw.exe")),
+                       str(PROJECT / "live_session.pyw"), str(uuid.UUID(sid))]
+            if follow:
+                command.append("--follow")
+            subprocess.Popen(command, cwd=PROJECT, creationflags=subprocess.CREATE_NO_WINDOW)
+        except (ValueError, OSError) as error:
+            self.error(error)
 
     def copy_id(self):
         choices = self.tree.selection()

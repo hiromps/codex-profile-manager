@@ -69,4 +69,14 @@ foreach ($location in $locations) {
     $shortcut.Save()
 }
 
+$programs = [Environment]::GetFolderPath('Programs')
+if ($programs) {
+    $shortcut = $shell.CreateShortcut((Join-Path $programs 'Codex Live Progress.lnk'))
+    $shortcut.TargetPath = $pythonw
+    $shortcut.Arguments = '"' + (Join-Path $PSScriptRoot 'live_session.pyw') + '" --running'
+    $shortcut.WorkingDirectory = $PSScriptRoot
+    $shortcut.Description = 'View the running Codex job without starting another session'
+    $shortcut.Save()
+}
+
 Write-Output 'Codex Profile Manager is installed. Open it from the desktop or Start menu.'

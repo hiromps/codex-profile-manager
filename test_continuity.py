@@ -168,6 +168,60 @@ class Tests(unittest.TestCase):
             self.e.discover(self.m.profiles(), self.m.profiles())
         self.assertFalse(self.e.jobs())
 
+    def test_managed_exec_can_hit_another_limit(self):
+        job = self.handoff_job()
+        path = Path(job["rollout"])
+        meta, end = map(json.loads, path.read_text().splitlines())
+        meta["payload"].update(source="exec", forked_from_id=str(uuid.uuid4()))
+        end["payload"]["turn_id"] = "later"
+        late = dict(type="event_msg", payload=dict(type="item_completed", thread_id=self.sid,
+                                                   turn_id="later"))
+        path.write_text("\n".join(map(json.dumps, (meta, end, late))) + "\n")
+        extended = "\\\\?\\" + str(path.resolve())
+        db = c.sqlite3.connect(self.m.data / "state_5.sqlite")
+        db.execute("UPDATE threads SET source='exec', rollout_path=?", (extended,))
+        db.commit()
+        db.close()
+        previous = json.dumps(dict(rollout="previous"))
+        self.e.db.execute("UPDATE jobs SET state='DONE',git=?", (previous,))
+        current_git = json.dumps(dict(rollout="new"))
+        with patch("continuity.owner", return_value="a"), patch("continuity.snapshot", return_value=current_git):
+            for _ in range(2):
+                self.e.next_scan = 0
+                self.e.discover(self.m.profiles(), self.m.profiles())
+        current = self.e.jobs()[0]
+        self.assertEqual((current["checkpoint"], current["state"]), ("handoff:a", "WAIT"))
+        self.assertEqual(current["rollout"], extended)
+        self.assertEqual(self.e.db.execute("SELECT count(*) FROM events WHERE profile='a'").fetchone()[0], 1)
+
+    def test_only_known_exec_forks_are_eligible(self):
+        job = self.handoff_job()
+        path = Path(job["rollout"])
+        meta, end = map(json.loads, path.read_text().splitlines())
+        meta["payload"].update(source="exec", forked_from_id=str(uuid.uuid4()))
+        path.write_text("\n".join(map(json.dumps, (meta, end))))
+        db = c.sqlite3.connect(self.m.data / "state_5.sqlite")
+        db.execute("UPDATE threads SET source='exec'")
+        db.commit()
+        db.close()
+        self.e.db.execute("DELETE FROM jobs")
+        with patch("continuity.owner", return_value="a"), patch("continuity.snapshot", return_value="new"):
+            self.e.next_scan = 0
+            self.e.discover(self.m.profiles(), self.m.profiles())
+            self.assertFalse(self.e.jobs())
+            self.e.log("分岐先", "a", self.sid)
+            self.e.next_scan = 0
+            self.e.discover(self.m.profiles(), self.m.profiles())
+            self.assertEqual(self.e.jobs()[0]["checkpoint"], "handoff:a")
+
+    def test_shared_rollout_rejects_sibling(self):
+        sessions = self.m.data / "sessions"
+        sessions.mkdir()
+        outside = self.m.data / "outside.jsonl"
+        outside.touch()
+        with self.assertRaises(ValueError):
+            c.shared_rollout(sessions, outside)
+
     def test_capacity_selection(self):
         job = self.handoff_job()
         self.e.cfg.update(prefer_capacity=True,profiles={"a":[1,True],"x":[2,False]})
