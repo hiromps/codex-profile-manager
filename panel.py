@@ -189,9 +189,12 @@ class Panel:
             except (ValueError, OSError):
                 messagebox.showerror("設定", "数値と自動起動の書き込み権限を確認してください")
         fields["handoff"] = tk.BooleanVar(value=cfg["handoff"])
-        ttk.Checkbutton(frame, text="上限で停止したCLI会話を別アカウントで自動再開（履歴共有・作業フォルダー書込可）",
+        ttk.Checkbutton(frame, text="上限で停止したCLI会話を別アカウントで自動再開（履歴共有・YOLO固定・承認なし）",
                         variable=fields["handoff"]).grid(row=8,column=0,columnspan=4,sticky="w")
-        ttk.Button(frame,text="設定を保存",command=save).grid(row=9,column=0)
+        fields["prefer_capacity"] = tk.BooleanVar(value=cfg["prefer_capacity"])
+        ttk.Checkbutton(frame, text="引き継ぎ先は利用枠の残量が最大のプロファイルを選ぶ（全枠で残り20%超）",
+                        variable=fields["prefer_capacity"]).grid(row=9,column=0,columnspan=4,sticky="w")
+        ttk.Button(frame,text="設定を保存",command=save).grid(row=10,column=0)
         self.refresh()
 
     def profile(self):

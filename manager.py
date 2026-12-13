@@ -31,6 +31,7 @@ OPTIONAL_SETTINGS = ("AGENTS.md", "AGENTS.override.md", "hooks.json")
 AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_REFRESH_TOKEN",
             "CODEX_ID_TOKEN", "OPENAI_CODEX_ACCOUNT_ID", "CODEX_AUTH_FILE")
 KEEP_OPEN = "--codex-manager-keep-open"
+YOLO_FLAG = "--dangerously-bypass-approvals-and-sandbox"
 PROFILE_TRANSFER_FORMAT = "codex-profile-manager"
 
 

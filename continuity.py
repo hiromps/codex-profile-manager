@@ -5,27 +5,58 @@ from contextlib import closing
 import json
 import sqlite3
 import subprocess as sp
+import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from manager import ConversationLocked, account_workspaces, usage_windows, open_read
+from manager import ConversationLocked, YOLO_FLAG, account_workspaces, usage_windows, open_read
 
 FLAGS = sp.CREATE_NO_WINDOW
 DEFAULTS = dict(monitor=False, auto=False, auto_switch=False, background=False, startup=False,
-                interval=300, retries=3, days=30, muted=[], profiles={}, handoff=False, since=0)
+                interval=300, retries=3, days=30, muted=[], profiles={}, handoff=False, since=0,
+                prefer_capacity=False)
+
+
+def reverse_records(stream):
+    """Read complete JSONL records from the end, including large command results."""
+    pos = stream.seek(0, 2)
+    tail = b""
+    while pos:
+        size = min(65536, pos)
+        pos -= size
+        stream.seek(pos)
+        parts = (stream.read(size) + tail).split(b"\n")
+        tail = parts[0]
+        for line in reversed(parts[1:]):
+            if line.strip():
+                yield json.loads(line)
+    if tail.strip():
+        yield json.loads(tail)
 
 
 def stopped_turn(path, sid, since):
     with path.open("rb") as stream:
         first = json.loads(stream.readline())
-        stream.seek(max(0, stream.seek(0, 2) - 65536))
-        last = json.loads(stream.read().rstrip().splitlines()[-1])
+        # Commands can finish after task_complete. Never cross a newer turn.
+        trailing = set()
+        for last in reverse_records(stream):
+            end = last["payload"]
+            if last["type"] != "event_msg":
+                return None
+            if end["type"] == "task_complete":
+                break
+            if end["type"] not in ("item_completed", "token_count") or end.get("thread_id", sid) != sid:
+                return None
+            if end.get("turn_id"):
+                trailing.add(end["turn_id"])
+        else:
+            return None
     meta, end = first["payload"], last["payload"]
     error = end.get("error") or {}
     if (first["type"] == "session_meta" and meta["id"] == sid and meta["source"] == "cli"
-            and last["type"] == "event_msg" and end["type"] == "task_complete"
+            and (not trailing or trailing == {end.get("turn_id")})
             and end.get("completed_at", 0) >= since and isinstance(error, dict)
             and (error.get("codex_error_info") == "usage_limit_exceeded"
                  or error.get("message", "").lower().startswith("your workspace is out of credits"))):
@@ -256,8 +287,23 @@ class Engine:
         since = max(self.cfg["since"], getattr(self, "scan_from", 0))
         scanned_at = time.time()
         with closing(open_read(index)) as db:
-            rows = db.execute("SELECT id,cwd,rollout_path FROM threads WHERE archived=0 AND updated_at>=?",
-                              (int(since),)).fetchall()
+            rows = db.execute("""SELECT id,cwd,rollout_path FROM threads
+                              WHERE archived=0 AND source='cli' AND updated_at>=?""", (int(since),)).fetchall()
+            forks = db.execute("""SELECT created_at,rollout_path FROM threads
+                               WHERE source='cli' AND created_at>=?""", (int(since),)).fetchall()
+        # A user may already have continued an interrupted session in another CLI.
+        continued = {}
+        for created, file in forks:
+            try:
+                path = Path(file).resolve()
+                if not path.is_relative_to(self.manager.sessions.resolve()):
+                    continue
+                with path.open("rb") as stream:
+                    parent = json.loads(stream.readline())["payload"].get("forked_from_id")
+                if parent:
+                    continued[parent] = max(created, continued.get(parent, 0))
+            except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                continue
         for sid, folder, rollout in rows:
             existing = self.db.execute("SELECT state,git FROM jobs WHERE sid=?", (sid,)).fetchone()
             if existing and existing["state"] != "DONE":
@@ -266,7 +312,8 @@ class Engine:
                 path = Path(rollout).resolve()
                 if not path.is_relative_to(self.manager.sessions.resolve()) or str(uuid.UUID(sid)) != sid:
                     continue
-                meta = stopped_turn(path, sid, since)
+                cutoff = max(since, continued.get(sid, 0) + 1)
+                meta = stopped_turn(path, sid, cutoff)
                 if not meta or not Path(folder).samefile(meta["cwd"]):
                     continue
                 source = owner(self.manager, names, meta)
@@ -276,7 +323,7 @@ class Engine:
                 # A fork leaves the failed parent turn intact even when it edits the project.
                 if existing and json.loads(existing["git"])["rollout"] == json.loads(git)["rollout"]:
                     continue
-                if not stopped_turn(path, sid, since):
+                if not stopped_turn(path, sid, cutoff):
                     continue
             except (ValueError, OSError, IndexError, KeyError, TypeError, AttributeError, sp.SubprocessError):
                 continue
@@ -295,20 +342,29 @@ class Engine:
         source = job["checkpoint"].split(":", 1)[1]
         options = self.cfg["profiles"]
         names = sorted(self.manager.profiles(), key=lambda n: options.get(n, [100])[0])
-        if not handoff_enabled(self.cfg) or source not in names or not options.get(source, [100])[0]:
+        def enabled(name):
+            rank, active = options.get(name, [100, True])
+            return active and rank > 0
+        if not handoff_enabled(self.cfg) or source not in names or not enabled(source):
             raise ValueError()
+        best = None
+        capacity = self.cfg["prefer_capacity"]
         for name in names:
-            if name == source or not options.get(name, [100])[0]:
+            if name == source or not enabled(name):
                 continue
             info = probe(self.manager, name)
             self.observe(name, info)
             if info["state"] not in ("AVAILABLE", "LOW_QUOTA") or info["workspace"] == job["workspace"]:
                 continue
-            self.reload()
-            if not handoff_enabled(self.cfg) or options != self.cfg["profiles"]:
-                raise ValueError()
-            return name, info
-        return None
+            if not capacity:
+                best = name, info
+                break
+            if info["state"] == "AVAILABLE" and (best is None or info["left"] > best[1]["left"]):
+                best = name, info
+        self.reload()
+        if not handoff_enabled(self.cfg) or options != self.cfg["profiles"] or capacity != self.cfg["prefer_capacity"]:
+            raise ValueError()
+        return best
 
     def register(self, name, sid):
         sid = str(uuid.UUID(sid))
@@ -368,28 +424,37 @@ class Engine:
             if a["state"] not in ("AVAILABLE", "LOW_QUOTA"):
                 raise ValueError()
             operation = "resume"
-            if handoff:
-                try:
-                    self.manager.guard_resume(["resume", sid], include_shared=True)
-                except ConversationLocked:
-                    operation = "fork"
-                    job["forked"] = True
-            else:
-                self.manager.guard_resume(["resume", sid])
+            try:
+                self.manager.guard_resume(["resume", sid], include_shared=True)
+            except ConversationLocked:
+                if not handoff:
+                    self.fail(job, "元の会話が使用中です。閉じてから再開するか、共有履歴から分岐してください")
+                    return
+                operation = "fork"
+                job["forked"] = True
             if snapshot(job["folder"], job["rollout"], sid) != job["git"]:
                 raise ValueError()
-            args = ["-c", "forced_chatgpt_workspace_id=" + json.dumps(job["workspace"]),"-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
-                    "exec", "--ignore-user-config", "--sandbox", "read-only", operation,
-                    "--json", sid, "直前の依頼の未完了部分を読み取り専用で続け、変更案を報告してください。外部操作は禁止です。"]
+            args = ["-c", "forced_chatgpt_workspace_id=" + json.dumps(job["workspace"]),
+                    "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
+                    "exec", "--ignore-user-config"]
             if handoff:
                 self.reload()
                 if not handoff_enabled(self.cfg) or self.cfg != settings:
                     raise ValueError()
-                args[args.index("read-only")] = "workspace-write"
-                args[-1] = "利用上限で中断した直前の依頼を続けてください。作業状態を確認し、完了済みの操作を重複実行しないでください。"
-            proc = sp.Popen(self.manager.command(args), cwd=job["folder"],
-                            env=self.manager.subscription_environment(name), creationflags=FLAGS,
-                            stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
+                args.extend([operation, YOLO_FLAG])
+                prompt = "利用上限で中断した元の依頼を続けてください。現在の作業状態を確認し、完了済みの操作を重複実行せず、残りの実装と検証を進めてください。"
+            else:
+                args.extend(["--sandbox", "read-only", operation])
+                prompt = "直前の依頼の未完了部分を読み取り専用で続け、変更案を報告してください。外部操作は禁止です。"
+            args.extend(["--json", sid, prompt])
+            errors = tempfile.TemporaryFile()
+            try:
+                proc = sp.Popen(self.manager.command(args), cwd=job["folder"],
+                                env=self.manager.subscription_environment(name), creationflags=FLAGS,
+                                stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=errors)
+            except Exception:
+                errors.close()
+                raise
         except Exception:
             self.fail(job, "認証・権限・CLI・Git・履歴を確認し、共有履歴から手動再開してください")
             return
@@ -401,34 +466,39 @@ class Engine:
         self.db.execute("UPDATE jobs SET state='RUNNING',reason='',profile=?,pid=?,tries=tries+1 WHERE sid=?",
                         (name, proc.pid, sid))
         self.log("分岐開始" if operation == "fork" else "再開開始", name, sid)
-        threading.Thread(target=self.watch, args=(proc, job, group), daemon=True).start()
+        threading.Thread(target=self.watch, args=(proc, job, group, errors), daemon=True).start()
 
     def fail(self, job, reason):
         self.db.execute("UPDATE jobs SET state='REVIEW',error=? WHERE sid=?", (reason, job["sid"]))
         self.log("要確認", job["profile"], job["sid"], "ERROR", reason)
 
-    def watch(self, proc, job, group):
+    def watch(self, proc, job, group, errors):
         success = False
         child = None
         forked = "forked" in job.keys() and job["forked"]
+        worker = Engine(self.manager)
+        worker.notify = self.notify
         with proc.stdout:
             for line in proc.stdout:
                 try:
                     event = json.loads(line)
                     if forked and event.get("type") == "thread.started":
                         child = str(uuid.UUID(event.get("thread_id", "")))
+                        if child != job["sid"]:
+                            worker.log("分岐先", job["profile"], child)
+                            worker.db.execute("UPDATE jobs SET reason=? WHERE sid=?", ("分岐先 " + child, job["sid"]))
                     success = success or event.get("type") == "turn.completed"
                 except (ValueError, AttributeError, TypeError):
                     continue
         code = proc.wait()
         sid, name = job["sid"], job["profile"]
-        worker = Engine(self.manager)
-        worker.notify = self.notify
+        with errors:
+            errors.seek(max(0, errors.seek(0, 2) - 4096))
+            diagnostic = errors.read().lower()
         try:
             if forked:
                 if not child or child == sid:
                     raise ValueError()
-                worker.log("分岐先", name, child)
             if group is None:
                 raise ValueError()
             deadline = time.monotonic() + 30
@@ -455,7 +525,15 @@ class Engine:
             worker.log("再開成功" if state == "DONE" else "リセット待機", name, sid, code=code)
         except Exception:
             worker.db.execute("UPDATE jobs SET code=?,pid=NULL WHERE sid=?", (code, sid))
-            worker.fail(job, "再開失敗。履歴とプロセスを確認してください")
+            reason = "再開失敗。履歴とプロセスを確認してください"
+            for marker, message in ((b"locked", "会話が使用中です"), (b"no rollout found", "共有履歴が見つかりません"),
+                                    (b"sandbox", "サンドボックス設定を確認してください"),
+                                    (b"thread/fork failed", "CLIが分岐を拒否しました"),
+                                    (b"thread/resume failed", "CLIが再開を拒否しました")):
+                if marker in diagnostic:
+                    reason = message
+                    break
+            worker.fail(job, reason)
         finally:
             if group:
                 group.close()

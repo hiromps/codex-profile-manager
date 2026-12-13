@@ -15,7 +15,7 @@ from math import ceil
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
-from manager import KEEP_OPEN, Manager, PROJECT
+from manager import KEEP_OPEN, Manager, PROJECT, YOLO_FLAG
 
 BG = "#101722"
 PANEL = "#172231"
@@ -35,12 +35,13 @@ PERMISSION_PRESETS = (
     ("workspace-write", "ワークスペース書き込み", "作業範囲外の操作は承認制"),
     ("yolo", "YOLO（フルアクセス）", "サンドボックスなし · 承認なし"),
 )
+DEFAULT_PERMISSION = next(i for i, preset in enumerate(PERMISSION_PRESETS) if preset[0] == "yolo")
 PERMISSION_FLAGS = {
     "config": (),
     "read-only": ("--sandbox", "read-only", "--ask-for-approval", "never"),
     "workspace-write": ("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
                         "-c", 'approvals_reviewer="user"'),
-    "yolo": ("--dangerously-bypass-approvals-and-sandbox",),
+    "yolo": (YOLO_FLAG,),
 }
 
 
@@ -152,7 +153,7 @@ class App:
             permissions, state="readonly", width=23, values=[preset[1] for preset in PERMISSION_PRESETS],
         )
         self.permission_choice.grid(row=0, column=1, sticky="ew")
-        self.permission_choice.current(0)
+        self.permission_choice.current(DEFAULT_PERMISSION)
         self.permission_detail = self.label(permissions, color=MUTED, font=("Yu Gothic UI", 9))
         self.permission_detail.grid(row=1, column=1, sticky="w")
         self.permission_choice.bind("<<ComboboxSelected>>", self.update_permission_detail)

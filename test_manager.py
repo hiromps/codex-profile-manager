@@ -354,6 +354,8 @@ class UsageDisplayTests(unittest.TestCase):
 
     def test_gui_launch_arguments_support_permission_presets_and_resume(self):
         launch_args = self.ui["session_args"]
+        default = self.ui["PERMISSION_PRESETS"][self.ui["DEFAULT_PERMISSION"]][0]
+        self.assertEqual(launch_args(default, []), ["--dangerously-bypass-approvals-and-sandbox"])
         self.assertEqual(launch_args("config", []), [])
         self.assertEqual(launch_args("read-only", ["fork", "id"]),
                          ["fork", "--sandbox", "read-only", "--ask-for-approval", "never", "id"])

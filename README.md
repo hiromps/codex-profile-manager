@@ -4,6 +4,9 @@
 
 A Windows desktop app for signing in to multiple ChatGPT accounts, switching workspaces, and sharing local Codex CLI settings and sessions across profiles. This is an independent project.
 
+> [!WARNING]
+> **v0.3.0 starts the GUI in YOLO mode.** This disables sandboxing and approval prompts. Choose a different preset under **起動時の権限** before launching an interactive session if needed. Automatic cross-account handoffs always run in YOLO mode and can send history and code to another workspace. If you enabled handoffs in an earlier build, that setting carries over. Review it before upgrading.
+
 ## Install on Windows
 
 1. Install [Python 3.12 or later](https://www.python.org/downloads/windows/) with Tkinter and make sure `python` is on PATH.
@@ -30,7 +33,7 @@ For older installations, update a clean main checkout with `git pull --ff-only` 
 - **Accounts** — Add a profile such as `work`, sign in with your browser or a device code, and select a default. The GUI currently uses Japanese labels.
 - **Workspace and usage** — See the active workspace, switch to another workspace available to the login, and view the remaining Codex usage and reset times reported by ChatGPT.
 - **Shared history** — Search local sessions and resume them with the selected profile.
-- **Launch permissions** — Use **起動時の権限** at the top of the GUI to follow the shared config, use read-only, allow workspace writes with approvals, or select YOLO (no sandbox and no approval prompts). The selection applies to new and resumed sessions launched from the GUI. Reopening the GUI returns to the shared-config option.
+- **Launch permissions** — Use **起動時の権限** at the top of the GUI to follow the shared config, use read-only, allow workspace writes with approvals, or select YOLO (no sandbox and no approval prompts). The selection applies to new and resumed sessions launched from the GUI. The GUI starts in YOLO mode. Automatic quota handoffs always use YOLO, even when another preset is selected for interactive launches.
 - **Project favorites** — Save a working folder with an optional profile and workspace, then start a new session or reopen a recent one.
 
 ```powershell
@@ -66,7 +69,15 @@ Keep the full source folder together. Close the previous GUI after jobs finish, 
 
 Use 共有履歴 → 継続登録 only for a conversation you may send to the selected account and workspace. 継続管理 → 設定 enables monitoring (300 seconds by default), automatic resume, background mode and sign-in startup separately. All four default off. The account tab sets polling order (0 disables supervision). Manual resume sends a new read-only continuation request immediately, even with monitoring off. Pause and cancel affect queued work only. Closing in background mode hides the window. Use the tray menu to reopen or quit.
 
-CLI 0.177.1 help and experimental app-server schema were checked. Live subscription execution, Windows startup and tray delivery remain unverified. Managed runs use ChatGPT, no API key fallback, ignore user config and request read-only proposals. They still consume Codex usage. Verify your plan and disable paid overages separately. Existing interactive launches retain their own config. Local history is shared across profiles. There is no automatic transfer. Protect continuity.sqlite (paths, Git status, IDs, events). Only register trusted committed Git projects without project Codex config. WAIT survives restart. REVIEW requires checking the PID, account, Git state and original history before manual recovery. No file rollback or reconstruction of lost conversations. Back up a damaged database before moving it aside with all instances closed.
+Manually registered jobs request read-only proposals. Managed runs use ChatGPT authentication, ignore user config and consume Codex usage. Only register trusted Git projects with a commit and no project Codex config. Protect `continuity.sqlite`, which contains paths, Git status, IDs and events. WAIT survives restart. For REVIEW, check the PID, account, Git state and original history before manual recovery.
+
+### Resume after a quota error
+
+In **継続管理 → 設定**, enable **監視**, **自動再開** and **上限で停止したCLI会話を別アカウントで自動再開**. Cross-account handoff is off on a fresh install. Set the priority of any excluded profile to 0 before enabling it. A locked conversation continues under a new ID shown in **履歴 → 分岐先**. Only enable this for projects you can share with all eligible workspaces.
+
+With **引き継ぎ先は利用枠の残量が最大のプロファイルを選ぶ** enabled, the manager compares each candidate's lowest remaining percentage across usage windows. It selects the highest value above 20%, using priority to break ties. If none qualify, it waits and checks again at the monitoring interval.
+
+To view a registered job from the source directory, replace `JOB_ID` with the session ID from **継続管理 → セッション** and run `pythonw .\live_session.pyw JOB_ID`. The read-only window shows messages and command status from that job's own history. For a separate fork, use the new ID in shared history.
 
 ### Automatic default profile switching
 

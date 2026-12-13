@@ -103,6 +103,8 @@ class Tests(unittest.TestCase):
             self.e.start(job)
             launch.assert_called_once()
             self.assertIn(self.sid,self.m.command.call_args.args[0])
+            self.assertIn("read-only",self.m.command.call_args.args[0])
+            self.assertNotIn(c.YOLO_FLAG,self.m.command.call_args.args[0])
             for _ in range(60):
                 if not self.e.running:
                     break
@@ -123,8 +125,8 @@ class Tests(unittest.TestCase):
                         json.dumps(dict(type="event_msg", payload=end)))
         self.assertIsNone(c.stopped_turn(path, self.sid, now+1))
         db = c.sqlite3.connect(self.m.data / "state_5.sqlite")
-        db.execute("CREATE TABLE threads(id,cwd,rollout_path,archived,updated_at)")
-        db.execute("INSERT INTO threads VALUES(?,?,?,0,?)",(self.sid,str(self.m.data),str(path),now))
+        db.execute("CREATE TABLE threads(id,cwd,rollout_path,archived,updated_at,created_at,source)")
+        db.execute("INSERT INTO threads VALUES(?,?,?,0,?,?,'cli')",(self.sid,str(self.m.data),str(path),now,now))
         db.commit()
         db.close()
         with patch("continuity.owner",return_value="b"), patch("continuity.snapshot",return_value="clean"):
@@ -135,6 +137,58 @@ class Tests(unittest.TestCase):
         self.e.db.execute("UPDATE jobs SET due=0")
         return self.e.jobs()[0]
 
+    def test_late_completion(self):
+        job = self.handoff_job()
+        path = Path(job["rollout"])
+        meta, end = map(json.loads, path.read_text().splitlines())
+        end["payload"]["turn_id"] = "one"
+        late = dict(type="event_msg", payload=dict(type="item_completed", thread_id=self.sid,
+                                                    turn_id="one", output="x"*80000))
+        def check(*events):
+            path.write_text("\n".join(map(json.dumps, (meta,end,*events)))+"\n")
+            return c.stopped_turn(path,self.sid,0)
+        self.assertTrue(check(late))
+        for kind in ["task_started","turn_aborted","task_complete","user_message"]:
+            self.assertIsNone(check(late,dict(type="event_msg",payload=dict(type=kind))))
+        late["payload"]["turn_id"] = "two"
+        self.assertIsNone(check(late))
+
+    def test_skip_parent_already_continued(self):
+        self.handoff_job()
+        self.e.db.execute("DELETE FROM jobs")
+        child = self.m.data / "child.jsonl"
+        child.write_text(json.dumps(dict(type="session_meta",payload=dict(forked_from_id=self.sid))))
+        db = c.sqlite3.connect(self.m.data / "state_5.sqlite")
+        db.execute("INSERT INTO threads VALUES(?,?,?,0,?,?,'cli')",
+                   (str(uuid.uuid4()),str(self.m.data),str(child),time.time()+2,time.time()+2))
+        db.commit()
+        db.close()
+        self.e.next_scan = 0
+        with patch("continuity.owner",return_value="b"), patch("continuity.snapshot",return_value="clean"):
+            self.e.discover(self.m.profiles(), self.m.profiles())
+        self.assertFalse(self.e.jobs())
+
+    def test_capacity_selection(self):
+        job = self.handoff_job()
+        self.e.cfg.update(prefer_capacity=True,profiles={"a":[1,True],"x":[2,False]})
+        self.e.save()
+        self.m.profiles.return_value = ["b","a","c","x","d"]
+        for left, expected in [([33,84,84],"c"),([85,85,85],"a"),([10,20,15],None)]:
+            choices = [dict(self.account, workspace="other", left=n,
+                            state="AVAILABLE" if n>20 else "LOW_QUOTA") for n in left]
+            with patch("continuity.probe",side_effect=choices) as probe:
+                choice = self.e.choose_target(job)
+                self.assertEqual(choice and choice[0],expected)
+                self.assertEqual([call.args[1] for call in probe.call_args_list],["a","c","d"])
+
+    def test_manual_lock_explained(self):
+        job = self.register()
+        self.m.guard_resume.side_effect = c.ConversationLocked()
+        with patch("continuity.probe", return_value=self.account):
+            self.e.start(job)
+        self.assertIn("使用中", self.e.jobs()[0]["error"])
+        self.m.command.assert_not_called()
+
     def test_handoff_non_default_once(self):
         job = self.handoff_job()
         self.m.active.return_value = "a"
@@ -144,11 +198,13 @@ class Tests(unittest.TestCase):
             self.e.start(job)
             self.e.start(job)
             run.assert_called_once()
+            run.call_args.kwargs["stderr"].close()
             self.m.subscription_environment.assert_called_once_with("a")
             args = self.m.command.call_args.args[0]
             self.assertIn("resume",args)
             self.assertIn(self.sid,args)
-            self.assertIn("workspace-write",args)
+            self.assertEqual(args[-5:-1], ["resume", c.YOLO_FLAG, "--json", self.sid])
+            self.assertNotIn("--sandbox",args)
             self.m.select.assert_not_called()
 
     def test_handoff_no_other_workspace(self):
@@ -172,7 +228,8 @@ class Tests(unittest.TestCase):
             self.e.start(job)
             run.assert_called_once()
             args = self.m.command.call_args.args[0]
-            self.assertEqual(args[-4:-1], ["fork","--json",self.sid])
+            self.assertEqual(args[-5:-1], ["fork",c.YOLO_FLAG,"--json",self.sid])
+            self.assertNotIn("--sandbox",args)
             for _ in range(60):
                 if not self.e.running:
                     break
