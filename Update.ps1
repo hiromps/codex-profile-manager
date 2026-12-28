@@ -13,6 +13,11 @@ function Invoke-UpdateGit {
 if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     throw 'Install Git for Windows and open a new terminal.'
 }
+# Windows cannot replace a running launcher. Stop here, before the update is half done.
+$launchers = (Join-Path $env:LOCALAPPDATA 'CodexProfileManager\bin'), (Join-Path $env:APPDATA 'npm')
+if (Get-Process -Name 'codex-*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -in $launchers }) {
+    throw 'Close all profile terminals before updating.'
+}
 if (-not (Test-Path -LiteralPath (Join-Path $source '.git'))) {
     # ZIP installations move to a managed checkout. Keep the original folder intact.
     $checkout = Join-Path $env:LOCALAPPDATA 'CodexProfileManager\source'

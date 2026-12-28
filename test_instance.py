@@ -88,6 +88,28 @@ class LaunchTests(unittest.TestCase):
         warning.assert_called_once()
 
 
+class ReopenTests(unittest.TestCase):
+    def close_window(self, restart):
+        ui = runpy.run_path(str(Path(__file__).with_name("app.pyw")))
+        steps = Mock()
+        steps.Instance.return_value.running = False
+        steps.App.return_value.restart = restart
+        with patch.dict(ui["main"].__globals__, Instance=steps.Instance, App=steps.App, tk=steps.tk,
+                        subprocess=steps.subprocess, Manager=Mock()), patch("sys.argv", ["app.pyw"]):
+            ui["main"]()
+        return [call[0] for call in steps.mock_calls], steps.subprocess.Popen
+
+    def test_updated_app_opens_after_the_old_one_lets_go(self):
+        # A copy started any earlier would only bring the closing window forward.
+        steps, start = self.close_window(["pythonw", "new/app.pyw"])
+        self.assertLess(steps.index("tk.Tk().mainloop"), steps.index("Instance().close"))
+        self.assertLess(steps.index("Instance().close"), steps.index("subprocess.Popen"))
+        self.assertEqual(start.call_args.args[0], ["pythonw", "new/app.pyw"])
+
+    def test_normal_exit_stays_closed(self):
+        self.close_window(())[1].assert_not_called()
+
+
 class PollTests(unittest.TestCase):
     def panel(self, *notices):
         panel = Panel.__new__(Panel)
@@ -120,6 +142,12 @@ class PollTests(unittest.TestCase):
         panel.root.destroy.assert_called_once()
         panel.root.after.assert_not_called()
 
+    def test_accepted_exit_carries_the_app_to_reopen(self):
+        panel = self.panel(("exit", ["pythonw", "app"]))
+        panel.poll()
+        self.assertEqual(panel.app.restart, ["pythonw", "app"])
+        panel.root.destroy.assert_called_once()
+
     def test_failed_result_keeps_the_main_window_polling(self):
         app_class = runpy.run_path(str(Path(__file__).with_name("app.pyw")))["App"]
         app = Mock()
@@ -141,7 +169,7 @@ class ResultTests(unittest.TestCase):
         app.profiles, app.section = ["a", "b"], "accounts"
         app.pending, app.auth_recheck = set(), set()
         app.auth, app.auth_checked, app.accounts, app.usage, app.usage_revision = {}, {}, {}, {}, {}
-        app.panel, app.banner, app.models = Mock(), Mock(), ("loaded",)
+        app.root, app.panel, app.banner, app.models = Mock(), Mock(), Mock(), ("loaded",)
         for name in ("work", "terminal", "error", "show", "show_auth", "show_usage", "update_profile_list"):
             setattr(app, name, Mock())
         app.selection = Mock(return_value="a")
@@ -207,6 +235,24 @@ class ResultTests(unittest.TestCase):
         self.app.show_models.assert_called_once_with()
         self.finish("status", ("接続済み", "", self.personal))
         self.assertNotIn(("models", ""), self.worked())
+
+    def test_update_reopens_only_when_wanted(self):
+        reopen, dialogs = ["pythonw", "app"], Mock()
+        with patch.dict(self.app.finish.__func__.__globals__, messagebox=dialogs):
+            dialogs.askyesno.return_value = False
+            self.finish("update", reopen, name="")
+            self.app.panel.quit.assert_not_called()
+            dialogs.askyesno.return_value = True
+            self.finish("update", reopen, name="")
+            self.app.panel.quit.assert_called_once_with(reopen)
+            # Without the monitor there is no job to wait for.
+            self.app.panel = None
+            self.finish("update", reopen, name="")
+            self.assertEqual(self.app.restart, reopen)
+            self.app.root.after_idle.assert_called_once_with(self.app.root.destroy)
+            self.app.error.assert_not_called()
+            self.finish("update", error=RuntimeError("x"), name="")
+            self.app.error.assert_called_once()
 
     def test_remaining_actions(self):
         self.finish("favorite", ("folder", ["resume"], True))

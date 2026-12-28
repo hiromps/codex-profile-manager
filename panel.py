@@ -68,9 +68,9 @@ class Panel:
         else:
             self.quit()
 
-    def quit(self):
+    def quit(self, restart=()):
         self.app.banner.set("実行中の確認が終わりしだい終了します…")
-        self.commands.put(("exit", ()))
+        self.commands.put(("exit", restart))
 
     def setup_tray(self):
         try:
@@ -98,6 +98,7 @@ class Panel:
     def handle(self, event, name):
         if event == "exit":
             self.closed = True
+            self.app.restart = name
             try:
                 if self.tray:
                     self.tray.stop()

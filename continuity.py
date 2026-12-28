@@ -660,7 +660,7 @@ def supervise(engine, commands, notices):
                 elif engine.running:
                     notices.put(("エラー", "管理中の処理が終了するまでお待ちください"))
                 else:
-                    notices.put(("exit", ""))
+                    notices.put(("exit", args))
                     return
             if time.monotonic() >= retry_at:
                 try:

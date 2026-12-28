@@ -24,7 +24,9 @@ Open **Codex Profile Manager** from the Start menu or desktop, then add a profil
 
 ## Update from GitHub
 
-Install Git for Windows, close the manager (including the tray) and profile terminals, then run `cpm-update` from any new terminal. Restart the app afterwards. This installs the latest commit on the official `main` branch, including changes that have not been tagged as releases.
+Install Git for Windows and close any terminals opened with a `codex-<name>` command. Press **最新版に更新** (Update to the latest version) at the bottom left of the manager, then choose **はい** (Yes) to reopen it on the new version. If a monitored job is still running, wait for it to finish, then exit from the tray and open the app again.
+
+If your version has no such button, close the manager too (including the tray), run `cpm-update` from any new terminal and restart the app afterwards. Both methods install the latest commit on the official `main` branch, including changes that have not been tagged as releases.
 
 For older installations, update a clean main checkout with `git pull --ff-only` and run `Setup.cmd` once. ZIP users can run `Setup.cmd` from a fresh [main ZIP](https://github.com/hiromps/codex-profile-manager/archive/refs/heads/main.zip). The first ZIP update creates a Git checkout in `%LOCALAPPDATA%\CodexProfileManager\source` and redirects the shortcuts there. The original ZIP folder stays intact. Local edits or diverging commits in a checkout stop the update.
 

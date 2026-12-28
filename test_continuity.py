@@ -340,7 +340,7 @@ class Tests(unittest.TestCase):
         self.e.notify = Mock()
         def error():
             return c.sqlite3.OperationalError("SECRET")
-        self.assertEqual(self.supervise([error, "ok", error, error, "ok"]), [("exit", "")])
+        self.assertEqual(self.supervise([error, "ok", error, error, "ok"]), [("exit", ())])
         self.assertEqual(self.failures(), ["OperationalError"] * 2)
         self.e.notify.assert_not_called()
 
@@ -353,11 +353,22 @@ class Tests(unittest.TestCase):
 
     def test_exit_works_while_monitoring_fails(self):
         with patch.object(self.e, "reload", side_effect=c.sqlite3.OperationalError()):
-            self.assertEqual(self.supervise([], [("exit", ())]), [("exit", "")])
+            self.assertEqual(self.supervise([], [("exit", ())]), [("exit", ())])
+
+    def test_only_an_accepted_exit_reopens_the_updated_app(self):
+        reopen = ("exit", ["pythonw", "app"])
+        self.assertEqual(self.supervise([], [reopen]), [reopen])
+        self.e.running["job"] = Mock()
+        def finished():
+            self.e.running.clear()
+            return OSError()
+        # A refused request is forgotten, so a later normal exit does not bring the app back.
+        refused, accepted = self.supervise([finished], [reopen])
+        self.assertEqual((refused[0], accepted), ("エラー", ("exit", ())))
 
     def test_failed_recovery_does_not_stop_the_monitor(self):
         with patch("continuity.recover", side_effect=[c.sqlite3.OperationalError(), None]) as recover:
-            self.assertEqual(self.supervise(["ok"]), [("exit", "")])
+            self.assertEqual(self.supervise(["ok"]), [("exit", ())])
         self.assertEqual(recover.call_count, 2)
 
     def test_registration_explains_the_cause(self):

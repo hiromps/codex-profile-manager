@@ -34,6 +34,14 @@ AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_REFR
 KEEP_OPEN = "--codex-manager-keep-open"
 YOLO_FLAG = "--dangerously-bypass-approvals-and-sandbox"
 PROFILE_TRANSFER_FORMAT = "codex-profile-manager"
+# How each message in Update.ps1 starts, and what the window says instead.
+UPDATE_ERRORS = {
+    "Close all": "開いているプロファイルの端末（codex-…）を閉じてから、もう一度更新してください。",
+    "Install Git": "Git for Windows が必要です。インストールしてから管理画面を開き直してください。",
+    "Switch to": "アプリのフォルダーが main 以外のブランチです。main に切り替えてから更新してください。",
+    "Local changes": "アプリのフォルダーに未コミットの変更があります。コミットするか退避してから更新してください。",
+    "Local commits": "アプリのフォルダーに GitHub にないコミットがあるため、更新を中止しました。",
+}
 
 
 @dataclass(frozen=True)
@@ -949,6 +957,26 @@ class Manager:
         if folder is not None:
             rows = [row for row in rows if row[2] and same_path(Path(row[2]), folder)]
         return rows
+
+
+def update_app():
+    """Install the latest main from GitHub and return the command that opens the updated app."""
+    script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & $env:CPM_UPDATE } "
+              "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }")
+    # No timeout: stopping halfway through setup is worse than a slow download.
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        env=dict(os.environ, CPM_UPDATE=str(PROJECT / "Update.ps1"), GIT_TERMINAL_PROMPT="0"),
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        lines = result.stderr.strip().splitlines()[-3:]
+        known = (text for start, text in UPDATE_ERRORS.items() if lines and lines[-1].startswith(start))
+        raise RuntimeError(next(known, "更新できませんでした。インターネット接続を確認して、もう一度お試しください。\n\n"
+                                + "\n".join(lines)))
+    # The first update of a ZIP install moves the app to another folder.
+    python, manager = (INSTALL_DATA / "runtime.txt").read_text(encoding="utf-8-sig").splitlines()
+    return [str(Path(python).with_name("pythonw.exe")), str(Path(manager).with_name("app.pyw"))]
 
 
 def main():

@@ -18,7 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 from instance import Instance
-from manager import KEEP_OPEN, Manager, PROJECT, YOLO_FLAG, failure_label
+from manager import KEEP_OPEN, Manager, PROJECT, YOLO_FLAG, failure_label, update_app
 
 BG = "#101722"
 PANEL = "#172231"
@@ -100,6 +100,7 @@ class App:
         self.usage = {}
         self.usage_revision = {}
         self.models = ()
+        self.restart = ()
         self.history_favorite = None
         self.auth_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="chatgpt-workspace")
         self.cwd = Path.home()
@@ -195,6 +196,7 @@ class App:
         transfer.pack(fill="x", pady=(8, 0))
         self.button(transfer, "インポート", self.import_profiles).pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.button(transfer, "エクスポート", self.export_profiles).pack(side="left", fill="x", expand=True)
+        self.button(left, "最新版に更新", self.start_update).pack(fill="x", pady=(8, 0))
 
         right = tk.Frame(body, bg=BG)
         right.pack(side="left", fill="both", expand=True, padx=(19, 0))
@@ -812,6 +814,10 @@ class App:
             raise RuntimeError("Codexのログアウトに失敗しました。認証状態を確認してください。")
         self.manager.unregister(name)
 
+    def start_update(self):
+        self.banner.set("GitHub から最新版を取得しています…")
+        self.work("update", "", update_app)
+
     def choose_directory(self):
         path = filedialog.askdirectory(initialdir=self.cwd, parent=self.root)
         if path:
@@ -909,6 +915,15 @@ class App:
             self.banner.set(f"codex-{name} を削除しました")
         elif action == "login":
             self.check_auth(name, force=True)
+        elif action == "update":
+            self.banner.set("最新版を入れました。終了して開き直すと反映されます")
+            if messagebox.askyesno("最新版に更新", "GitHub の最新版を入れました。\n管理画面を開き直して反映しますか？",
+                                   parent=self.root):
+                if self.panel:
+                    self.panel.quit(value)
+                else:
+                    self.restart = value
+                    self.root.after_idle(self.root.destroy)
 
     def finish_status(self, name, value, error):
         recheck = name in self.auth_recheck
@@ -1151,6 +1166,8 @@ def main():
     if instance:
         # Account checks can keep the process alive for a while. Let a new launch start now.
         instance.close()
+    if app.restart:
+        subprocess.Popen(app.restart, cwd=Path(app.restart[1]).parent)
 
 
 if __name__ == "__main__":

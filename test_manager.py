@@ -1,13 +1,17 @@
 import contextlib
 import json
 import msvcrt
+import os
 import runpy
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import manager as m
 from manager import (ConversationLocked, Manager, ModelOption, account_workspaces, atomic_write, failure_label, merge_index,
                      merge_jsonl, open_read, selected_workspace, usage_windows)
 
@@ -453,6 +457,61 @@ class UsageDisplayTests(unittest.TestCase):
         self.assertEqual(display(now + 3600, now), ("あと1時間", "soon"))
         self.assertEqual(display(now + 86400, now), ("あと1日", "today"))
         self.assertEqual(display(now + 90000, now), ("あと1日1時間", "normal"))
+
+
+
+class UpdateTests(unittest.TestCase):
+    """Run PowerShell for real, but never from a checkout: the real script would reinstall this PC."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data = self.root / "local" / "CodexProfileManager"
+        self.data.mkdir(parents=True)
+        self.project = self.root / "導入 先"
+        self.project.mkdir()
+        for change in (patch.object(m, "PROJECT", self.project), patch.object(m, "INSTALL_DATA", self.data),
+                       patch.dict(os.environ, LOCALAPPDATA=str(self.root / "local"), APPDATA=str(self.root / "roaming"))):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def script(self, text):
+        (self.project / "Update.ps1").write_text(text, encoding="utf-8-sig")
+
+    def test_the_updated_copy_is_opened_next(self):
+        # The first update of a ZIP install moves the app, so the old folder must not be reopened.
+        self.script("$file = Join-Path $env:LOCALAPPDATA 'CodexProfileManager\\runtime.txt'\n"
+                    "[IO.File]::WriteAllLines($file, @('C:\\Py\\python.exe', 'C:\\新しい 場所\\manager.py'))\n"
+                    "Write-Output 'done'")
+        self.assertEqual(m.update_app(), [r"C:\Py\pythonw.exe", r"C:\新しい 場所\app.pyw"])
+
+    def test_failure_is_explained(self):
+        self.script("throw 'Switch to the main branch before updating.'")
+        with self.assertRaisesRegex(RuntimeError, "main 以外のブランチ"):
+            m.update_app()
+        self.script("[Console]::Error.WriteLine('fatal: 接続できません'); throw 'Git update failed.'")
+        with self.assertRaisesRegex(RuntimeError, "(?s)インターネット接続.*fatal: 接続できません"):
+            m.update_app()
+
+    def test_every_explanation_matches_the_script(self):
+        script = Path(m.__file__).with_name("Update.ps1").read_text(encoding="ascii")
+        for start in m.UPDATE_ERRORS:
+            self.assertIn(f"throw '{start}", script)
+
+    def test_open_profile_terminal_stops_the_update_before_any_change(self):
+        shutil.copy2(Path(__file__).with_name("Update.ps1"), self.project)
+        # Without the check, this folder stops the script before it can reach the network or the installer.
+        (self.data / "source").mkdir()
+        (self.data / "bin").mkdir()
+        terminal = self.data / "bin" / "codex-demo.exe"
+        shutil.copy2(os.environ["COMSPEC"], terminal)
+        with subprocess.Popen([terminal], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW):
+            with self.assertRaisesRegex(RuntimeError, "端末"):
+                m.update_app()
+        with self.assertRaisesRegex(RuntimeError, "Expected a Git checkout"):
+            m.update_app()
 
 
 if __name__ == "__main__":
