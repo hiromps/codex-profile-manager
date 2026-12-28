@@ -69,6 +69,8 @@ Keep the full source folder together. Close the previous GUI after jobs finish, 
 
 Use 共有履歴 → 継続登録 only for a conversation you may send to the selected account and workspace. 継続管理 → 設定 enables monitoring (300 seconds by default), automatic resume, background mode and sign-in startup separately. All four default off. The account tab sets polling order (0 disables supervision). Manual resume sends a new read-only continuation request immediately, even with monitoring off. Pause and cancel affect queued work only. Closing in background mode hides the window. Use the tray menu to reopen or quit.
 
+Only one manager runs per user. Opening the shortcut again, or left-clicking the tray icon, brings the running window forward. Brief monitoring failures are retried and recorded under 継続管理 → 履歴. The tray reports a problem after three failures in a row.
+
 Manually registered jobs request read-only proposals. Managed runs use ChatGPT authentication, ignore user config and consume Codex usage. Only register trusted Git projects with a commit and no project Codex config. Protect `continuity.sqlite`, which contains paths, Git status, IDs and events. WAIT survives restart. For REVIEW, check the PID, account, Git state and original history before manual recovery.
 
 ### Resume after a quota error

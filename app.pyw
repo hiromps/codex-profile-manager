@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,8 @@ from math import ceil
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
-from manager import KEEP_OPEN, Manager, PROJECT, YOLO_FLAG
+from instance import Instance
+from manager import KEEP_OPEN, Manager, PROJECT, YOLO_FLAG, failure_label
 
 BG = "#101722"
 PANEL = "#172231"
@@ -104,9 +106,9 @@ class App:
         root.geometry("1050x790")
         root.minsize(870, 710)
         root.configure(background=BG)
+        root.report_callback_exception = self.callback_failed
         self.style()
         from panel import Panel
-        import sqlite3
         try:
             self.panel = Panel(self) if "--smoke" not in sys.argv else None
         except (sqlite3.Error, ValueError, TypeError):
@@ -336,7 +338,7 @@ class App:
             self.start_switch(name, account, dialog.result)
 
     def start_switch(self, name, account, target):
-        if any((action, name) in self.pending for action in ("login", "delete", "switch", "favorite")):
+        if self.busy(name, "login", "delete", "switch", "favorite"):
             self.banner.set("このアカウントで進行中の操作が完了してから切り替えてください")
             return
         self.invalidate_usage(name)
@@ -446,9 +448,8 @@ class App:
         if self.section != "accounts" or name != self.selection():
             return
         account = self.accounts.get(name)
-        if not account or not account.current or any(
-            (action, name) in self.pending for action in ("status", "usage", "switch", "login", "delete")
-        ):
+        if not account or not account.current or self.busy(
+                name, "status", "usage", "switch", "login", "delete"):
             return
         workspace_id = account.current.account_id
         cached = self.usage.get(name)
@@ -667,7 +668,7 @@ class App:
         if not Path(item.folder).is_dir():
             self.error("作業フォルダーが見つかりません。案件を編集して、移動先を選んでください。")
             return
-        if any((action, profile) in self.pending for action in ("switch", "login", "delete", "favorite")):
+        if self.busy(profile, "login", "delete", "switch", "favorite"):
             self.banner.set("このアカウントで進行中の操作が完了してから起動してください")
             return
         keep = bool(args)
@@ -707,7 +708,7 @@ class App:
         return process
 
     def login(self, name, *, device):
-        if any((action, name) in self.pending for action in ("login", "switch", "delete", "favorite")):
+        if self.busy(name, "login", "delete", "switch", "favorite"):
             self.banner.set(f"codex-{name} の進行中の操作を確認してください")
             return
         args = ["login", "--device-auth"] if device else ["login"]
@@ -760,7 +761,7 @@ class App:
             self.work("import", "", lambda: self.manager.import_profiles(path))
 
     def remove(self, name):
-        if any((action, name) in self.pending for action in ("login", "switch", "delete", "favorite")):
+        if self.busy(name, "login", "delete", "switch", "favorite"):
             self.banner.set("進行中の操作が完了してから削除してください")
             return
         if messagebox.askyesno("アカウントを削除",
@@ -786,7 +787,7 @@ class App:
             self.check_auth(name)
 
     def check_auth(self, name, *, force=False):
-        if any((action, name) in self.pending for action in ("switch", "login", "delete")):
+        if self.busy(name, "login", "delete", "switch"):
             return
         if ("status", name) in self.pending:
             if force:
@@ -819,82 +820,99 @@ class App:
         else:
             threading.Thread(target=worker, daemon=True).start()
 
+    def busy(self, name, *actions):
+        return any((action, name) in self.pending for action in actions)
+
     def poll(self):
-        while not self.results.empty():
-            (action, name), value, error = self.results.get()
-            self.pending.discard((action, name))
-            if action == "status":
-                if any((item, name) in self.pending for item in ("switch", "login", "delete")):
-                    self.auth_recheck.discard(name)
-                    continue
-                if name in self.auth_recheck:
-                    self.auth_recheck.discard(name)
-                    if name in self.profiles:
-                        self.check_auth(name, force=True)
-                    continue
-                if name in self.profiles:
-                    self.auth_checked[name] = time.monotonic()
-                    status, identity, account = value if not error else ("認証状態を取得できません", "", None)
-                    self.apply_account(name, status, identity, account)
-            elif action == "usage":
-                if name in self.profiles and ("switch", name) not in self.pending:
-                    account = self.accounts.get(name)
-                    if error:
-                        if account and account.current:
-                            self.usage[name] = (account.current.account_id, None, time.monotonic())
-                    elif value:
-                        revision, workspace_id, snapshot = value
-                        if (revision == self.usage_revision.get(name, 0) and account and account.current
-                                and account.current.account_id == workspace_id):
-                            self.usage[name] = (workspace_id, snapshot, time.monotonic())
-                    if self.section == "accounts" and self.selection() == name:
-                        self.show_usage(name)
-                        if not error and name not in self.usage:
-                            self.check_usage(name)
-            elif action == "switch":
-                self.invalidate_usage(name)
-                if error:
-                    self.apply_account(name, "接続状態を再確認中…", self.auth.get(name, ("", "", None))[1], None)
-                    self.check_auth(name, force=True)
-                    self.banner.set("現在のワークスペースを再確認しています")
-                    self.error(error)
-                else:
-                    if self.panel:
-                        self.panel.commands.put(("switch", (name,)))
-                    self.auth_checked[name] = time.monotonic()
-                    if ("status", name) in self.pending:
-                        self.auth_recheck.add(name)
-                    self.apply_account(name, "接続済み", self.auth.get(name, ("", "", None))[1], value)
-                    self.banner.set(f"codex-{name} を「{value.current.label}」に切り替えました")
-            elif action == "favorite" and not error:
-                folder, args, keep = value
-                self.terminal(name, args, cwd=folder, keep=keep)
-            elif action == "import":
-                self.refresh(preferred=value.added[0] if value and value.added else None)
-                if error:
-                    self.banner.set("")
-                    self.error(error)
-                else:
-                    summary = f"追加 {len(value.added)} 件 · 登録済み {len(value.skipped)} 件"
-                    if value.added:
-                        summary += "。未認証のプロファイルはログインしてください。"
-                    self.banner.set(summary)
-            elif error:
+        try:
+            while not self.results.empty():
+                self.finish(*self.results.get())
+        finally:
+            # One failed update must not stop later results from reaching the window.
+            self.root.after(120, self.poll)
+
+    def finish(self, key, value, error):
+        action, name = key
+        self.pending.discard(key)
+        if action == "status":
+            self.finish_status(name, value, error)
+        elif action == "usage":
+            self.finish_usage(name, value, error)
+        elif action == "switch":
+            self.finish_switch(name, value, error)
+        elif action == "import":
+            self.refresh(preferred=value.added[0] if value and value.added else None)
+            if error:
                 self.banner.set("")
                 self.error(error)
-            elif action == "add":
-                self.refresh(name)
-                self.banner.set(f"codex-{name} を追加しました。ブラウザーからログインできます。")
-            elif action == "delete":
-                self.auth.pop(name, None)
-                self.auth_checked.pop(name, None)
-                self.accounts.pop(name, None)
-                self.invalidate_usage(name)
-                self.refresh()
-                self.banner.set(f"codex-{name} を削除しました")
-            elif action == "login":
-                self.check_auth(name, force=True)
-        self.root.after(120, self.poll)
+            else:
+                summary = f"追加 {len(value.added)} 件 · 登録済み {len(value.skipped)} 件"
+                if value.added:
+                    summary += "。未認証のプロファイルはログインしてください。"
+                self.banner.set(summary)
+        elif error:
+            self.banner.set("")
+            self.error(error)
+        elif action == "favorite":
+            folder, args, keep = value
+            self.terminal(name, args, cwd=folder, keep=keep)
+        elif action == "add":
+            self.refresh(name)
+            self.banner.set(f"codex-{name} を追加しました。ブラウザーからログインできます。")
+        elif action == "delete":
+            self.auth.pop(name, None)
+            self.auth_checked.pop(name, None)
+            self.accounts.pop(name, None)
+            self.invalidate_usage(name)
+            self.refresh()
+            self.banner.set(f"codex-{name} を削除しました")
+        elif action == "login":
+            self.check_auth(name, force=True)
+
+    def finish_status(self, name, value, error):
+        recheck = name in self.auth_recheck
+        self.auth_recheck.discard(name)
+        if name not in self.profiles or self.busy(name, "login", "delete", "switch"):
+            return
+        if recheck:
+            self.check_auth(name, force=True)
+            return
+        self.auth_checked[name] = time.monotonic()
+        self.apply_account(name, *(("認証状態を取得できません", "", None) if error else value))
+
+    def finish_usage(self, name, value, error):
+        if name not in self.profiles or self.busy(name, "switch"):
+            return
+        account = self.accounts.get(name)
+        if error:
+            if account and account.current:
+                self.usage[name] = (account.current.account_id, None, time.monotonic())
+        elif value:
+            revision, workspace_id, snapshot = value
+            if (revision == self.usage_revision.get(name, 0) and account and account.current
+                    and account.current.account_id == workspace_id):
+                self.usage[name] = (workspace_id, snapshot, time.monotonic())
+        if self.section == "accounts" and self.selection() == name:
+            self.show_usage(name)
+            if not error and name not in self.usage:
+                self.check_usage(name)
+
+    def finish_switch(self, name, value, error):
+        self.invalidate_usage(name)
+        identity = self.auth.get(name, ("", "", None))[1]
+        if error:
+            self.apply_account(name, "接続状態を再確認中…", identity, None)
+            self.check_auth(name, force=True)
+            self.banner.set("現在のワークスペースを再確認しています")
+            self.error(error)
+            return
+        if self.panel:
+            self.panel.commands.put(("switch", (name,)))
+        self.auth_checked[name] = time.monotonic()
+        if ("status", name) in self.pending:
+            self.auth_recheck.add(name)
+        self.apply_account(name, "接続済み", identity, value)
+        self.banner.set(f"codex-{name} を「{value.current.label}」に切り替えました")
 
     def apply_account(self, name, status, identity, account):
         old = self.auth.get(name, ("", "", None))[2]
@@ -914,6 +932,26 @@ class App:
 
     def error(self, error):
         messagebox.showerror("Codex Profile Manager", str(error), parent=self.root)
+
+    def callback_failed(self, _kind, error, _trace):
+        # pythonw has no console, so Tkinter's default report would vanish.
+        if sys.stderr:
+            traceback.print_exception(error)
+        self.banner.set(f"画面の処理に失敗しました。もう一度お試しください。（{failure_label(error)}）")
+
+    def reveal(self):
+        """Bring the window forward from the tray, the taskbar or behind other windows."""
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(500, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def watch_launches(self, instance):
+        self.root.after(200, self.watch_launches, instance)
+        if instance.requested():
+            self.reveal()
+            instance.confirm()
 
 
 class WorkspaceDialog(simpledialog.Dialog):
@@ -1044,16 +1082,31 @@ class FavoriteDialog(simpledialog.Dialog):
 
 def main():
     manager = Manager.installed()
+    instance = None if "--smoke" in sys.argv else Instance(manager.data)
+    if instance and instance.running:
+        # Windows startup passes --background. It should not pull an open window forward.
+        if "--background" not in sys.argv and not instance.ask():
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showwarning("Codex Profile Manager", "すでに起動していますが、応答がありません。\n"
+                                   "タスクトレイのアイコンから終了するか、少し待ってからもう一度開いてください。")
+            root.destroy()
+        return
     root = tk.Tk()
     if not manager.registry.is_file():
         root.withdraw()
         messagebox.showerror("Codex Profile Manager", "Install.ps1 を実行してセットアップしてください。")
         root.destroy()
         return
-    App(root, manager)
-    if "--smoke" in sys.argv:
+    app = App(root, manager)
+    if instance:
+        app.watch_launches(instance)
+    else:
         root.after(1000, root.destroy)
     root.mainloop()
+    if instance:
+        # Account checks can keep the process alive for a while. Let a new launch start now.
+        instance.close()
 
 
 if __name__ == "__main__":

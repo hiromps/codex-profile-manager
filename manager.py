@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import traceback
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -214,12 +215,33 @@ def stamp():
     return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
+def failure_label(error):
+    """Name a failure by type, code and call path. Messages can hold paths or account data."""
+    codes = (getattr(error, key, None) for key in ("sqlite_errorname", "winerror", "errno"))
+    calls = [f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)
+             if Path(frame.filename).parent == PROJECT]
+    return " ".join(filter(None, (type(error).__name__, str(next(filter(None, codes), "")), " > ".join(calls[-4:]))))
+
+
+def retry_briefly(operation, transient):
+    """Repeat an operation for about half a second while another process releases a file."""
+    for _ in range(19):
+        try:
+            return operation()
+        except (OSError, sqlite3.OperationalError) as error:
+            if not transient(error):
+                raise
+        time.sleep(0.025)
+    return operation()
+
+
 def atomic_write(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         stream.write(data)
     try:
-        os.replace(temporary, path)
+        # Windows refuses the replacement while another process is reading the target.
+        retry_briefly(lambda: os.replace(temporary, path), lambda error: isinstance(error, PermissionError))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -269,7 +291,18 @@ def sql_id(value):
 
 
 def open_read(path):
-    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=15)
+    def connect():
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=15)
+        try:
+            # The first statement maps the WAL index. It fails with an I/O error for a few
+            # milliseconds after any Codex process exits. Later statements reuse the mapping.
+            db.execute("select 1 from sqlite_master limit 1").fetchone()
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    return retry_briefly(connect, lambda error: getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_IOERR)
 
 
 def normalize_rollout(raw, roots):
@@ -420,7 +453,10 @@ class Manager:
 
     def state(self):
         if self.registry.is_file():
-            return json.loads(self.registry.read_text(encoding="utf-8"))
+            # Reading fails for a moment while another process replaces the file.
+            contents = retry_briefly(lambda: self.registry.read_text(encoding="utf-8"),
+                                     lambda error: isinstance(error, PermissionError))
+            return json.loads(contents)
         return {"profiles": [], "active": None, "layout": 2}
 
     def save(self, state):

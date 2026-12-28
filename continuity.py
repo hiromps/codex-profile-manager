@@ -1,7 +1,7 @@
 """Local, opt-in supervision of explicitly authorized history entries."""
 import base64
 import hashlib
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import sqlite3
 import subprocess as sp
@@ -11,12 +11,19 @@ import time
 import uuid
 from pathlib import Path
 
-from manager import ConversationLocked, YOLO_FLAG, account_workspaces, usage_windows, open_read
+from manager import (AccountRequestError, ConversationLocked, YOLO_FLAG, account_workspaces, failure_label,
+                     open_read, usage_windows)
 
 FLAGS = sp.CREATE_NO_WINDOW
+RETRY_AFTER = 10
+ALERT_AFTER = 3
 DEFAULTS = dict(monitor=False, auto=False, auto_switch=False, background=False, startup=False,
                 interval=300, retries=3, days=30, muted=[], profiles={}, handoff=False, since=0,
                 prefer_capacity=False)
+
+
+class Refused(ValueError):
+    """A check failed. The message is written for the user and names no path or account."""
 
 
 def reverse_records(stream):
@@ -110,10 +117,10 @@ def inspect_account(manager, name):
             if not info:
                 return None
             if info["type"] != "chatgpt":
-                raise ValueError()
+                raise Refused("ChatGPTアカウントでログインしたプロファイルを選んでください。")
             session = account_workspaces(rpc.request("accountSession/list", {"refreshWorkspaceMetadata": False}))
             if not session or not session.current:
-                raise ValueError()
+                raise Refused("現在のワークスペースを確認できません。「状態を再確認」を押してください。")
             key = hashlib.sha256(session.session_id.encode()).hexdigest()
             return key, session.current, info.get("planType")
 
@@ -123,7 +130,7 @@ def inspect_account(manager, name):
         result = rpc.request("account/rateLimits/read", {})
         key, workspace, plan = first
         if first != identity() or result.get("accountId") != workspace.account_id:
-            raise ValueError()
+            raise Refused("確認中にワークスペースが変わりました。もう一度お試しください。")
         state, reset = classify(result)
         windows = usage_windows(result)
         return dict(state=state, reset=reset, key=key, workspace=workspace.account_id,
@@ -134,7 +141,7 @@ def inspect_account(manager, name):
 def snapshot(folder, rollout, sid):
     path = Path(folder)
     if not path.is_dir() or not Path(rollout).is_file():
-        raise ValueError()
+        raise Refused("作業フォルダーか会話の履歴ファイルが見つかりません。")
     digest = hashlib.sha256()
     found = False
     with open(rollout, "rb") as stream:
@@ -144,23 +151,26 @@ def snapshot(folder, rollout, sid):
                 digest.update(line)
                 if record.get("type") == "session_meta":
                     if record["payload"]["id"] != sid:
-                        raise ValueError()
+                        raise Refused("履歴ファイルの内容が選んだ会話と一致しません。")
                     found = True
     if not found:
-        raise ValueError()
+        raise Refused("履歴ファイルから会話を確認できません。")
 
     def git(*args):
-        return sp.check_output(["git", "--no-optional-locks", *args], cwd=path,
-                               stderr=sp.DEVNULL, creationflags=FLAGS, timeout=20)
+        try:
+            return sp.check_output(["git", "--no-optional-locks", *args], cwd=path,
+                                   stderr=sp.DEVNULL, creationflags=FLAGS, timeout=20)
+        except (OSError, sp.SubprocessError) as error:
+            raise Refused("作業フォルダーがコミット済みのGit案件か確認してください。") from error
     root = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
     for parent in (path.resolve(), *path.resolve().parents):
         if (parent / ".codex/config.toml").exists():
-            raise ValueError()
+            raise Refused("案件内に .codex/config.toml があるため継続管理の対象外です。")
         if parent.samefile(root):
             break
     lock = path / git("rev-parse", "--git-path", "index.lock").decode().strip()
     if lock.exists():
-        raise ValueError()
+        raise Refused("Gitの操作中です。終わってからもう一度お試しください。")
     status = git("status", "--porcelain", "-uall").decode(errors="replace")
     diff = git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")
     return json.dumps(dict(rollout=digest.hexdigest(), head=git("rev-parse", "HEAD").decode().strip(), branch=git("branch", "--show-current").decode().strip(),
@@ -209,7 +219,7 @@ class Engine:
         self.accounts = {}
         self.running = {}
         self.next_scan = 0
-
+        self.scan_from = 0
         self.notify = lambda event, name: None
         self.reload()
 
@@ -227,12 +237,12 @@ class Engine:
     def jobs(self):
         return self.db.execute("SELECT * FROM jobs ORDER BY created DESC").fetchall()
 
-    def log(self, event, name, sid="", level="INFO", error="", code=None):
+    def log(self, event, name, sid="", level="INFO", error="", code=None, *, notify=True):
         self.db.execute("""INSERT INTO events VALUES(?,?,?,?,?,?,?,?,coalesce(
             (SELECT tries FROM jobs WHERE sid=?),0))""",
             (time.time(), level, event, name, sid, "失敗" if error else "記録", code, error, sid))
         self.db.execute("DELETE FROM events WHERE at<?", (time.time()-86400*self.cfg["days"],))
-        if event not in self.cfg["muted"]:
+        if notify and event not in self.cfg["muted"]:
             self.notify(event, name)
 
     def observe(self, name, info):
@@ -279,8 +289,14 @@ class Engine:
                 if candidate["state"] not in ("AVAILABLE", "LOW_QUOTA"):
                     continue
                 self.reload()
-                if (self.cfg["monitor"] and self.cfg["auto_switch"] and options == self.cfg["profiles"]
-                        and self.manager.select(target, expected=active)):
+                if not self.cfg["monitor"] or not self.cfg["auto_switch"] or options != self.cfg["profiles"]:
+                    return
+                try:
+                    switched = self.manager.select(target, expected=active)
+                except (OSError, ValueError) as error:
+                    self.log("自動切り替え失敗", target, level="ERROR", error=failure_label(error))
+                    return
+                if switched:
                     self.notify("default_changed", (active, target))
                     self.log("自動切り替え", target)
                 return
@@ -293,7 +309,7 @@ class Engine:
         index = self.manager.shared / "state_5.sqlite"
         if not index.exists():
             return
-        since = max(self.cfg["since"], getattr(self, "scan_from", 0))
+        since = max(self.cfg["since"], self.scan_from)
         scanned_at = time.time()
         with closing(open_read(index)) as db:
             rows = db.execute("""SELECT id,cwd,rollout_path,source FROM threads
@@ -387,13 +403,20 @@ class Engine:
     def register(self, name, sid):
         sid = str(uuid.UUID(sid))
         a = inspect_account(self.manager, name)
-        row = next(r for r in self.manager.recent("") if r[0] == sid and not r[4])
+        if a["state"] == "AUTH_EXPIRED":
+            raise Refused("ログインの有効期限が切れています。このプロファイルでログインし直してください。")
+        row = next((r for r in self.manager.recent("") if r[0] == sid and not r[4]), None)
+        if not row:
+            raise Refused("共有履歴にこの会話が見つかりません。保管済みの会話は登録できません。")
         folder, rollout = row[2], row[5]
         git = snapshot(folder, rollout, sid)
-        self.db.execute("""INSERT INTO jobs(sid,checkpoint,created,profile,workspace,identity,
-          folder,rollout,state,reason,due,git) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (sid, uuid.uuid4().hex, time.time(), name, a["workspace"], a["key"],
-           folder, rollout, "WAIT", a["state"], a["reset"], git))
+        try:
+            self.db.execute("""INSERT INTO jobs(sid,checkpoint,created,profile,workspace,identity,
+              folder,rollout,state,reason,due,git) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (sid, uuid.uuid4().hex, time.time(), name, a["workspace"], a["key"],
+               folder, rollout, "WAIT", a["state"], a["reset"], git))
+        except sqlite3.IntegrityError as error:
+            raise Refused("この会話は登録済みです。「継続管理」の「セッション」で状態を確認してください。") from error
         self.observe(name, a)
         self.log("保存完了", name, sid)
 
@@ -558,6 +581,7 @@ class Engine:
             worker.db.close()
             self.running.pop(sid, None)
 
+
 def probe(manager, name):
     try:
         return inspect_account(manager, name)
@@ -573,58 +597,91 @@ def recover(engine):
             engine.fail(job, "前回の処理が中断。PIDと共有履歴を確認してください")
 
 
+def run_command(engine, op, args, notices):
+    """Apply one request from the window. The user is waiting, so explain any failure now."""
+    try:
+        if op == "register":
+            engine.register(*args)
+        elif op == "switch":
+            engine.log("切り替え", *args)
+        elif not engine.action(*args):
+            raise Refused("実行中の処理は停止できません")
+    except Exception as error:
+        # Other exception messages can hold paths or account data.
+        explained = isinstance(error, (Refused, AccountRequestError))
+        notices.put(("エラー", str(error) if explained else f"操作を完了できませんでした。（{failure_label(error)}）"))
+
+
+def tick(engine):
+    """Run one monitoring pass and start at most one job."""
+    cfg = engine.cfg
+    options = cfg["profiles"]
+    names = sorted(engine.manager.profiles(), key=lambda n: options.get(n, [100])[0])
+    enabled = [n for n in names if options.get(n, [100, True])[1]]
+    if cfg["monitor"]:
+        engine.discover(names, enabled)
+        engine.monitor_once(enabled)
+    for job in engine.jobs():
+        if engine.running:
+            break
+        name = job["profile"]
+        if job["state"] not in ("WAIT", "MANUAL"):
+            continue
+        if name not in names:
+            engine.fail(job, "プロファイルを確認してください")
+        elif name in enabled and job["due"] <= time.time() and (
+                job["state"] == "MANUAL" or cfg["monitor"] and cfg["auto"]):
+            if job["checkpoint"].startswith("handoff:"):
+                if not handoff_enabled(cfg):
+                    continue
+            elif job["state"] == "WAIT" and engine.accounts.get(name, {}).get("reset", 0) > time.time():
+                continue
+            engine.start(job)
+            break
+
+
 def supervise(engine, commands, notices):
     import msvcrt
     with (engine.manager.data / "monitor.lock").open("a+b") as lock:
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            notices.put(("エラー", "別の画面で監視中です。監視操作は先に開いた画面で行ってください"))
+            notices.put(("エラー", "別の Codex Profile Manager が監視中です。先に開いた画面を終了してから開き直してください。"))
             notices.put(("secondary", ""))
             return
-        recover(engine)
+        recovered = False
+        failures, recorded, retry_at = 0, None, 0
         while True:
-            try:
-                engine.reload()
-                if not commands.empty():
-                    op, args = commands.get()
-                    if op == "exit":
-                        if engine.running:
-                            notices.put(("エラー", "管理中の処理が終了するまでお待ちください"))
-                            continue
-                        notices.put(("exit", ""))
-                        return
-                    if op == "register":
-                        engine.register(*args)
-                    elif op == "switch":
-                        engine.log("切り替え", *args)
-                    elif not engine.action(*args):
-                        notices.put(("エラー", "実行中の処理は停止できません"))
-                cfg = engine.cfg
-                options = cfg["profiles"]
-                names = sorted(engine.manager.profiles(), key=lambda n: options.get(n, [100])[0])
-                enabled = [n for n in names if options.get(n, [100, True])[1]]
-                if cfg["monitor"]:
-                    engine.discover(names, enabled)
-                    engine.monitor_once(enabled)
-                for job in engine.jobs():
-                    if engine.running:
-                        break
-                    name = job["profile"]
-                    if job["state"] not in ("WAIT", "MANUAL"):
-                        continue
-                    if name not in names:
-                        engine.fail(job, "プロファイルを確認してください")
-                    elif name in enabled and job["due"] <= time.time() and (
-                            job["state"] == "MANUAL" or cfg["monitor"] and cfg["auto"]):
-                        if job["checkpoint"].startswith("handoff:"):
-                            if not handoff_enabled(cfg):
-                                continue
-                        elif job["state"] == "WAIT" and engine.accounts.get(name, {}).get("reset",0) > time.time():
-                            continue
-                        engine.start(job)
-                        break
-            except Exception:
-                notices.put(("エラー", "登録・監視失敗。重複、ログイン、Git、履歴、保存先を確認してください"))
-                time.sleep(10)
+            # Commands come first so the window can close even when monitoring keeps failing.
+            if not commands.empty():
+                op, args = commands.get()
+                if op != "exit":
+                    run_command(engine, op, args, notices)
+                elif engine.running:
+                    notices.put(("エラー", "管理中の処理が終了するまでお待ちください"))
+                else:
+                    notices.put(("exit", ""))
+                    return
+            if time.monotonic() >= retry_at:
+                try:
+                    engine.reload()
+                    if not recovered:
+                        recover(engine)
+                        recovered = True
+                    tick(engine)
+                except Exception as error:
+                    failures += 1
+                    retry_at = time.monotonic() + RETRY_AFTER
+                    label = failure_label(error)
+                    if label != recorded:
+                        recorded = label
+                        # The database may be what failed. The alert below still reaches the user.
+                        with suppress(sqlite3.Error):
+                            engine.log("監視エラー", "", level="ERROR", error=label, notify=False)
+                    if failures == ALERT_AFTER:
+                        notices.put(("監視エラー", f"監視に続けて失敗しています。自動で再試行します。（{label}）"))
+                else:
+                    if failures >= ALERT_AFTER:
+                        notices.put(("監視を再開", "継続管理は正常に戻りました"))
+                    failures, recorded = 0, None
             time.sleep(1)

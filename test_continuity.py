@@ -1,5 +1,6 @@
 import io
 import json
+import queue
 import tempfile
 import time
 import unittest
@@ -311,6 +312,92 @@ class Tests(unittest.TestCase):
             self.e.start(job)
             self.assertEqual(self.e.jobs()[0]["state"],"REVIEW")
             run.assert_not_called()
+
+    def supervise(self, passes, commands=()):
+        """Run the monitor loop with one scripted outcome per second, then ask it to exit."""
+        inbox, notices, clock = queue.Queue(), queue.Queue(), [100.0]
+        for command in commands:
+            inbox.put(command)
+        outcomes = iter(passes)
+        def one_pass(engine):
+            outcome = next(outcomes, None)
+            if outcome is None:
+                inbox.put(("exit", ()))
+            elif outcome != "ok":
+                raise outcome()
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch("continuity.tick", side_effect=one_pass), \
+             patch("continuity.time", Mock(wraps=time, sleep=sleep, monotonic=lambda: clock[0])):
+            c.supervise(self.e, inbox, notices)
+        return [notices.get() for _ in range(notices.qsize())]
+
+    def failures(self):
+        return [row["summary"].split(" supervise:")[0]
+                for row in self.e.db.execute("SELECT * FROM events WHERE event='監視エラー'")]
+
+    def test_passing_monitor_failure_is_recorded_without_an_alert(self):
+        self.e.notify = Mock()
+        def error():
+            return c.sqlite3.OperationalError("SECRET")
+        self.assertEqual(self.supervise([error, "ok", error, error, "ok"]), [("exit", "")])
+        self.assertEqual(self.failures(), ["OperationalError"] * 2)
+        self.e.notify.assert_not_called()
+
+    def test_lasting_monitor_failure_alerts_once_and_reports_recovery(self):
+        notices = self.supervise([lambda: OSError(5, "SECRET")] * 6 + ["ok", "ok"])
+        self.assertEqual([event for event, _ in notices], ["監視エラー", "監視を再開", "exit"])
+        self.assertIn("OSError 5", notices[0][1])
+        self.assertEqual(self.failures(), ["OSError 5"])
+        self.assertNotIn("SECRET", str(notices) + str(list(self.e.db.iterdump())))
+
+    def test_exit_works_while_monitoring_fails(self):
+        with patch.object(self.e, "reload", side_effect=c.sqlite3.OperationalError()):
+            self.assertEqual(self.supervise([], [("exit", ())]), [("exit", "")])
+
+    def test_failed_recovery_does_not_stop_the_monitor(self):
+        with patch("continuity.recover", side_effect=[c.sqlite3.OperationalError(), None]) as recover:
+            self.assertEqual(self.supervise(["ok"]), [("exit", "")])
+        self.assertEqual(recover.call_count, 2)
+
+    def test_registration_explains_the_cause(self):
+        def message(account=self.account, snapshot="clean"):
+            outcome = dict(side_effect=snapshot) if isinstance(snapshot, Exception) else dict(return_value=snapshot)
+            with patch("continuity.inspect_account", return_value=account), patch("continuity.snapshot", **outcome):
+                (event, text), _ = self.supervise(["ok"], [("register", ("local", self.sid))])
+            self.assertEqual(event, "エラー")
+            return text
+        self.assertIn("ログイン", message(account=dict(state="AUTH_EXPIRED")))
+        self.assertIn("Git", message(snapshot=c.Refused("Gitの操作中です")))
+        unknown = message(snapshot=OSError(5, "SECRET"))
+        self.assertIn("OSError 5", unknown)
+        self.assertNotIn("SECRET", unknown)
+        self.register()
+        self.assertIn("登録済み", message())
+        self.m.recent.return_value = []
+        self.assertIn("見つかりません", message())
+
+    def test_snapshot_names_the_failed_check(self):
+        folder, rollout = self.m.data / "project", self.m.data / "history.jsonl"
+        def check(text):
+            with self.assertRaisesRegex(c.Refused, text):
+                c.snapshot(folder, rollout, self.sid)
+        check("見つかりません")
+        folder.mkdir()
+        rollout.write_text(json.dumps(dict(type="session_meta", payload=dict(id="other"))))
+        check("履歴")
+        rollout.write_text(json.dumps(dict(type="session_meta", payload=dict(id=self.sid))))
+        check("コミット済みのGit")
+
+    def test_failed_automatic_switch_is_reported(self):
+        self.m.active.return_value = "local"
+        self.m.select.side_effect = PermissionError(13, "SECRET")
+        self.e.cfg.update(monitor=True, auto_switch=True)
+        self.e.save()
+        self.e.notify = Mock()
+        with patch("continuity.probe", side_effect=[dict(state="LIMIT_REACHED"), dict(state="AVAILABLE")]):
+            self.e.monitor_once(["local", "work"])
+        self.e.notify.assert_called_with("自動切り替え失敗", "work")
 
     def test_notifications(self):
         self.e.notify = Mock()

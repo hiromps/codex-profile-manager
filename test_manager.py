@@ -6,9 +6,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from manager import ConversationLocked, Manager, account_workspaces, merge_index, merge_jsonl, selected_workspace, usage_windows
+from manager import (ConversationLocked, Manager, account_workspaces, atomic_write, failure_label, merge_index,
+                     merge_jsonl, open_read, selected_workspace, usage_windows)
 
 
 class ProfileTests(unittest.TestCase):
@@ -338,6 +339,57 @@ class WorkspaceTests(unittest.TestCase):
             "primary": {"usedPercent": 15}}}]
         manager.account_server = Mock(return_value=contextlib.nullcontext(rpc))
         self.assertIsNone(manager.account_usage("a", "personal"))
+
+
+class TransientFileTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("create table threads(id)")
+            db.execute("insert into threads values ('one')")
+
+    @staticmethod
+    def failing(code):
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = code
+        return Mock(execute=Mock(side_effect=error))
+
+    def test_read_retries_while_an_exiting_codex_releases_the_index(self):
+        broken, connect = self.failing(sqlite3.SQLITE_IOERR_TRUNCATE), sqlite3.connect
+        with patch("manager.sqlite3.connect", side_effect=[broken, connect(self.path)]), patch("manager.time.sleep"):
+            with contextlib.closing(open_read(self.path)) as db:
+                self.assertEqual(db.execute("select id from threads").fetchall(), [("one",)])
+        broken.close.assert_called_once()
+
+    def test_read_reports_lasting_and_unrelated_errors(self):
+        for code, attempts in ((sqlite3.SQLITE_IOERR_TRUNCATE, 20), (sqlite3.SQLITE_NOTADB, 1)):
+            with patch("manager.sqlite3.connect", return_value=self.failing(code)) as connect, \
+                    patch("manager.time.sleep"), self.assertRaises(sqlite3.OperationalError):
+                open_read(self.path)
+            self.assertEqual(connect.call_count, attempts)
+
+    def test_write_waits_for_a_reader_and_leaves_no_temporary_file(self):
+        target = self.path.with_name("profiles.json")
+        target.write_bytes(b"old")
+        reader = target.open("rb")
+        with patch("manager.time.sleep", side_effect=lambda _: reader.close()):
+            atomic_write(target, b"new")
+        self.assertEqual(target.read_bytes(), b"new")
+        with target.open("rb"), patch("manager.time.sleep"), self.assertRaises(PermissionError):
+            atomic_write(target, b"blocked")
+        self.assertEqual({item.name for item in target.parent.iterdir()}, {"profiles.json", "state_5.sqlite"})
+
+
+    def test_failure_label_names_the_place_without_the_message(self):
+        try:
+            open_read(self.path.with_name("SECRET.sqlite"))
+        except sqlite3.OperationalError as error:
+            label = failure_label(error)
+        self.assertRegex(label, r"^OperationalError SQLITE_CANTOPEN .*open_read:\d+ > .*connect:\d+$")
+        self.assertNotIn("SECRET", label)
+        self.assertNotIn("SECRET", failure_label(ValueError("SECRET")))
 
 
 class UsageDisplayTests(unittest.TestCase):

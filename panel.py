@@ -28,6 +28,7 @@ def startup(on):
 
 class Panel:
     secondary = False
+    closed = False
     tray = None
     window = None
 
@@ -37,9 +38,11 @@ class Panel:
         self.commands, self.notices = queue.Queue(), queue.Queue()
         self.accounts = {}
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.setup_tray()
         threading.Thread(target=self.run, daemon=True).start()
         self.poll()
-        if "--background" in sys.argv and self.engine.cfg["background"]:
+        # Without a tray icon, closing would end the app right after Windows starts it.
+        if "--background" in sys.argv and self.engine.cfg["background"] and self.tray:
             self.close()
 
     def run(self):
@@ -63,7 +66,11 @@ class Panel:
                 self.window.withdraw()
             self.root.withdraw()
         else:
-            self.commands.put(("exit", ()))
+            self.quit()
+
+    def quit(self):
+        self.app.banner.set("実行中の確認が終わりしだい終了します…")
+        self.commands.put(("exit", ()))
 
     def setup_tray(self):
         try:
@@ -72,44 +79,53 @@ class Panel:
         except ImportError:
             return
         def item(title, action):
-            return tray.MenuItem(title, lambda: self.notices.put((action, "")))
+            # The default entry also answers a left click on the icon.
+            return tray.MenuItem(title, lambda: self.notices.put((action, "")), default=action == "show")
         self.tray = tray.Icon("CodexProfileManager", Image.new("RGB", (32, 32), "#14887c"),
             "Codex Profile Manager", tray.Menu(item("表示", "show"), item("監視開始", "start"),
             item("一時停止", "pause"), item("監視停止", "stop"), item("終了", "quit")))
         self.tray.run_detached()
 
     def poll(self):
-        if not hasattr(self, "initialized"):
-            self.initialized = True
-            self.setup_tray()
-        while not self.notices.empty():
-            event, name = self.notices.get()
-            if event == "exit":
+        try:
+            while not self.closed and not self.notices.empty():
+                self.handle(*self.notices.get())
+        finally:
+            # One failed notice must not stop later ones, such as the request to exit.
+            if not self.closed:
+                self.root.after(500, self.poll)
+
+    def handle(self, event, name):
+        if event == "exit":
+            self.closed = True
+            try:
                 if self.tray:
                     self.tray.stop()
+            finally:
                 self.root.destroy()
-                return
-            if event == "secondary":
-                self.secondary = True
-            elif event == "default_changed":
-                old, target = name
-                self.app.refresh(target if self.app.selection() == old else None)
-            elif event == "show":
-                self.root.deiconify()
-                self.show()
-            elif event == "quit":
-                self.commands.put(("exit", ()))
-            elif event in ("start", "pause", "stop"):
-                self.engine.cfg["monitor"] = event == "start"
-                if event == "stop":
-                    self.engine.cfg["auto"] = False
-                self.engine.save()
-            elif event == "エラー":
-                self.root.deiconify()
-                messagebox.showwarning("継続管理", name)
-            elif self.tray:
+        elif event == "secondary":
+            self.secondary = True
+        elif event == "default_changed":
+            old, target = name
+            self.app.refresh(target if self.app.selection() == old else None)
+        elif event == "show":
+            self.app.reveal()
+            self.show()
+        elif event == "quit":
+            self.quit()
+        elif event in ("start", "pause", "stop"):
+            self.engine.cfg["monitor"] = event == "start"
+            if event == "stop":
+                self.engine.cfg["auto"] = False
+            self.engine.save()
+        elif event == "エラー":
+            self.app.reveal()
+            messagebox.showwarning("継続管理", name)
+        else:
+            if event.startswith("監視"):
+                self.app.banner.set(name)
+            if self.tray:
                 self.tray.notify(name, event)
-        self.root.after(500, self.poll)
 
     def open_running(self):
         running = next((j for j in self.engine.jobs() if j["state"] == "RUNNING"), None)
