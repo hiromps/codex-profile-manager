@@ -34,6 +34,7 @@ For older installations, update a clean main checkout with `git pull --ff-only` 
 - **Workspace and usage** — See the active workspace, switch to another workspace available to the login, and view the remaining Codex usage and reset times reported by ChatGPT.
 - **Shared history** — Search local sessions and resume them with the selected profile.
 - **Launch permissions** — Use **起動時の権限** at the top of the GUI to follow the shared config, use read-only, allow workspace writes with approvals, or select YOLO (no sandbox and no approval prompts). The selection applies to new and resumed sessions launched from the GUI. The GUI starts in YOLO mode. Automatic quota handoffs always use YOLO, even when another preset is selected for interactive launches.
+- **Model and reasoning effort** — Pick **モデル** and **思考の深さ** next to the permissions before launching. The choices come from a signed-in account and apply to the same launches as the permissions, not to automatic handoffs. Leave them on **指定しない** to use the shared config, or the conversation's own settings when resuming. Choosing only an effort keeps a resumed conversation's model. Both reset when the app closes.
 - **Project favorites** — Save a working folder with an optional profile and workspace, then start a new session or reopen a recent one.
 
 ```powershell

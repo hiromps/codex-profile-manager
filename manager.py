@@ -94,6 +94,13 @@ class Favorite:
 
 
 @dataclass(frozen=True)
+class ModelOption:
+    id: str
+    label: str
+    efforts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ProfileImport:
     added: tuple[str, ...]
     skipped: tuple[str, ...]
@@ -875,6 +882,19 @@ class Manager:
             return None
         windows = usage_windows(result)
         return AccountUsage(windows, datetime.now().astimezone(), result.get("ordinaryUsageAllowed")) if windows else None
+
+    def models(self, name):
+        with self.account_server(name) as rpc:
+            return tuple(
+                ModelOption(item["model"], item["displayName"],
+                            tuple(option["reasoningEffort"] for option in item["supportedReasoningEfforts"]))
+                for item in rpc.request("model/list", {})["data"]
+            )
+
+    def saved_model(self, thread_id):
+        with contextlib.closing(open_read(self.shared / "state_5.sqlite")) as db:
+            row = db.execute("select model from threads where id = ?", (thread_id,)).fetchone()
+        return row[0] if row else None
 
     def favorites(self):
         path = self.data / "favorites.json"

@@ -46,12 +46,18 @@ PERMISSION_FLAGS = {
                         "-c", 'approvals_reviewer="user"'),
     "yolo": (YOLO_FLAG,),
 }
+UNSET = "指定しない"
 
 
-def session_args(mode, args):
+def session_args(mode, args, model=None, effort=None):
+    flags = [*PERMISSION_FLAGS[mode]]
+    if model:
+        flags += ["--model", model]
+    if effort:
+        flags += ["-c", f'model_reasoning_effort="{effort}"']
     if args and args[0] in ("resume", "fork"):
-        return [args[0], *PERMISSION_FLAGS[mode], *args[1:]]
-    return [*PERMISSION_FLAGS[mode], *args]
+        return [args[0], *flags, *args[1:]]
+    return [*flags, *args]
 
 
 def remaining_display(remaining):
@@ -93,6 +99,7 @@ class App:
         self.accounts = {}
         self.usage = {}
         self.usage_revision = {}
+        self.models = ()
         self.history_favorite = None
         self.auth_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="chatgpt-workspace")
         self.cwd = Path.home()
@@ -151,16 +158,24 @@ class App:
         self.label(top, "Codex Profile Manager", font=("Segoe UI Semibold", 24)).pack(side="left")
         permissions = tk.Frame(top, bg=BG)
         permissions.pack(side="right")
-        self.label(permissions, "起動時の権限").grid(row=0, column=0, padx=(0, 9), sticky="w")
+        self.label(permissions, "起動時の権限").grid(row=0, column=2, padx=(14, 9), sticky="w")
         self.permission_choice = ttk.Combobox(
             permissions, state="readonly", width=23, values=[preset[1] for preset in PERMISSION_PRESETS],
         )
-        self.permission_choice.grid(row=0, column=1, sticky="ew")
+        self.permission_choice.grid(row=0, column=3, sticky="ew")
         self.permission_choice.current(DEFAULT_PERMISSION)
         self.permission_detail = self.label(permissions, color=MUTED, font=("Yu Gothic UI", 9))
-        self.permission_detail.grid(row=1, column=1, sticky="w")
+        self.permission_detail.grid(row=1, column=3, sticky="w")
         self.permission_choice.bind("<<ComboboxSelected>>", self.update_permission_detail)
         self.update_permission_detail()
+        self.label(permissions, "モデル").grid(row=0, column=0, padx=(0, 9), sticky="w")
+        self.model_choice = ttk.Combobox(permissions, state="readonly", width=15)
+        self.model_choice.grid(row=0, column=1)
+        self.model_choice.bind("<<ComboboxSelected>>", self.show_efforts)
+        self.label(permissions, "思考の深さ").grid(row=1, column=0, padx=(0, 9), sticky="w")
+        self.effort_choice = ttk.Combobox(permissions, state="readonly", width=15)
+        self.effort_choice.grid(row=1, column=1, pady=(4, 0))
+        self.show_models()
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, padx=26)
         left = tk.Frame(body, bg=PANEL, width=245, padx=14, pady=15)
@@ -206,9 +221,30 @@ class App:
         mode, _, description = PERMISSION_PRESETS[self.permission_choice.current()]
         self.permission_detail.configure(text=description, fg=WARN if mode == "yolo" else MUTED)
 
+    def show_models(self):
+        self.model_choice.configure(values=[UNSET, *(model.label for model in self.models)])
+        self.model_choice.current(0)
+        self.show_efforts()
+
+    def show_efforts(self, _event=None):
+        chosen = self.model_choice.current()
+        # Without a model, the config or the resumed conversation decides. Offer what all models accept.
+        models = self.models[chosen - 1:chosen] if chosen else self.models
+        efforts = [effort for effort in models[0].efforts
+                   if all(effort in model.efforts for model in models)] if models else []
+        self.effort_choice.configure(values=[UNSET, *efforts])
+        if self.effort_choice.get() not in efforts:
+            self.effort_choice.current(0)
+
     def session_command(self, args):
         mode, _, _ = PERMISSION_PRESETS[self.permission_choice.current()]
-        return session_args(mode, args)
+        chosen = self.model_choice.current()
+        model = self.models[chosen - 1].id if chosen else None
+        effort = self.effort_choice.get() if self.effort_choice.current() else None
+        if effort and not model and args[:1] == ["resume"]:
+            # Codex resumes with the config's model when only the depth is given.
+            model = self.manager.saved_model(args[1])
+        return session_args(mode, args, model, effort)
 
     def selection(self):
         selected = self.listbox.curselection()
@@ -840,6 +876,11 @@ class App:
             self.finish_usage(name, value, error)
         elif action == "switch":
             self.finish_switch(name, value, error)
+        elif action == "models":
+            # A failed fetch leaves both choices unset. The next account check tries again.
+            if value:
+                self.models = value
+                self.show_models()
         elif action == "import":
             self.refresh(preferred=value.added[0] if value and value.added else None)
             if error:
@@ -923,6 +964,9 @@ class App:
             self.accounts[name] = account
         else:
             self.accounts.pop(name, None)
+        if status == "接続済み" and not self.models:
+            # shortcut: one list for every account, split it when accounts start offering different models.
+            self.work("models", "", lambda: self.manager.models(name))
         self.auth[name] = (status, identity, current)
         selected = self.selection()
         self.update_profile_list(selected)

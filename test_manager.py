@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from manager import (ConversationLocked, Manager, account_workspaces, atomic_write, failure_label, merge_index,
+from manager import (ConversationLocked, Manager, ModelOption, account_workspaces, atomic_write, failure_label, merge_index,
                      merge_jsonl, open_read, selected_workspace, usage_windows)
 
 
@@ -340,6 +340,26 @@ class WorkspaceTests(unittest.TestCase):
         manager.account_server = Mock(return_value=contextlib.nullcontext(rpc))
         self.assertIsNone(manager.account_usage("a", "personal"))
 
+    def test_saved_model_comes_from_the_shared_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager = Manager(Path(folder), Path(folder))
+            manager.shared.mkdir()
+            with contextlib.closing(sqlite3.connect(manager.shared / "state_5.sqlite")) as db, db:
+                db.execute("create table threads(id, model)")
+                db.execute("insert into threads values('one', 'gpt-x')")
+            self.assertEqual(manager.saved_model("one"), "gpt-x")
+            self.assertIsNone(manager.saved_model("missing"))
+
+    def test_models_keep_the_catalog_order_and_depths(self):
+        manager, rpc = Manager(), Mock()
+        rpc.request.return_value = {"data": [
+            {"model": name, "displayName": name.upper(), "supportedReasoningEfforts": [
+                {"reasoningEffort": depth, "description": ""} for depth in depths]}
+            for name, depths in (("big", ("low", "ultra")), ("small", ("low",)))], "nextCursor": None}
+        manager.account_server = Mock(return_value=contextlib.nullcontext(rpc))
+        self.assertEqual(manager.models("a"), (ModelOption("big", "BIG", ("low", "ultra")),
+                                               ModelOption("small", "SMALL", ("low",))))
+
 
 class TransientFileTests(unittest.TestCase):
     def setUp(self):
@@ -418,6 +438,11 @@ class UsageDisplayTests(unittest.TestCase):
                           "-c", 'approvals_reviewer="user"', "thread-id"])
         self.assertEqual(launch_args("yolo", ["resume", "thread-id"]),
                          ["resume", "--dangerously-bypass-approvals-and-sandbox", "thread-id"])
+        effort = ["-c", 'model_reasoning_effort="high"']
+        self.assertEqual(launch_args("config", [], "gpt-x"), ["--model", "gpt-x"])
+        self.assertEqual(launch_args("config", ["fork", "id"], effort="high"), ["fork", *effort, "id"])
+        self.assertEqual(launch_args("yolo", ["resume", "id"], "gpt-x", "high"),
+                         ["resume", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-x", *effort, "id"])
 
     def test_reset_countdown_boundaries_and_unknown_value(self):
         display = self.ui["reset_display"]

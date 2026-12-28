@@ -2,12 +2,14 @@ import runpy
 import tempfile
 import threading
 import time
+import tkinter as tk
 import unittest
 from pathlib import Path
+from tkinter import ttk
 from unittest.mock import Mock, patch
 
 from instance import Instance
-from manager import AccountWorkspaces, ProfileImport, Workspace
+from manager import AccountWorkspaces, ModelOption, ProfileImport, Workspace
 from panel import Panel
 
 
@@ -139,7 +141,7 @@ class ResultTests(unittest.TestCase):
         app.profiles, app.section = ["a", "b"], "accounts"
         app.pending, app.auth_recheck = set(), set()
         app.auth, app.auth_checked, app.accounts, app.usage, app.usage_revision = {}, {}, {}, {}, {}
-        app.panel, app.banner = Mock(), Mock()
+        app.panel, app.banner, app.models = Mock(), Mock(), ("loaded",)
         for name in ("work", "terminal", "error", "show", "show_auth", "show_usage", "update_profile_list"):
             setattr(app, name, Mock())
         app.selection = Mock(return_value="a")
@@ -192,6 +194,20 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(self.worked(), [("status", "a")])
         self.app.error.assert_called_once()
 
+    def test_models_load_once_from_a_connected_account(self):
+        self.app.models, self.app.show_models = (), Mock()
+        self.finish("status", ("未認証", "", None))
+        self.assertNotIn(("models", ""), self.worked())
+        self.finish("status", ("接続済み", "", self.personal))
+        self.assertIn(("models", ""), self.worked())
+        self.finish("models", error=OSError(), name="")
+        self.app.error.assert_not_called()
+        self.assertEqual(self.app.models, ())
+        self.finish("models", ("loaded",), name="")
+        self.app.show_models.assert_called_once_with()
+        self.finish("status", ("接続済み", "", self.personal))
+        self.assertNotIn(("models", ""), self.worked())
+
     def test_remaining_actions(self):
         self.finish("favorite", ("folder", ["resume"], True))
         self.app.terminal.assert_called_once_with("a", ["resume"], cwd="folder", keep=True)
@@ -206,6 +222,45 @@ class ResultTests(unittest.TestCase):
         for action in ("favorite", "add", "delete", "import"):
             self.finish(action, error=OSError(action))
         self.assertEqual(self.app.error.call_count, 4)
+
+
+class ModelChoiceTests(unittest.TestCase):
+    def setUp(self):
+        ui = runpy.run_path(str(Path(__file__).with_name("app.pyw")))
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = self.app = ui["App"].__new__(ui["App"])
+        app.permission_choice = Mock(**{"current.return_value": 0})
+        app.model_choice, app.effort_choice = (ttk.Combobox(root, state="readonly") for _ in range(2))
+        app.models = ()
+        app.show_models()
+
+    def choose(self, box, index):
+        box.current(index)
+        self.app.show_efforts()
+
+    def test_only_supported_depths_can_be_launched(self):
+        app = self.app
+        self.assertEqual(app.session_command(["resume", "id"]), ["resume", "id"])
+        app.models = (ModelOption("big", "Big", ("low", "high", "ultra")), ModelOption("small", "Small", ("low", "high")))
+        app.show_models()
+        self.assertEqual(app.session_command([]), [])
+        # The model of a resumed conversation is unknown, so offer what every model accepts.
+        self.assertEqual(app.effort_choice["values"][1:], ("low", "high"))
+        self.choose(app.model_choice, 1)
+        self.choose(app.effort_choice, 3)
+        self.assertEqual(app.session_command([]), ["--model", "big", "-c", 'model_reasoning_effort="ultra"'])
+        self.choose(app.model_choice, 2)
+        self.assertEqual(app.session_command([]), ["--model", "small"])
+        self.choose(app.effort_choice, 2)
+        self.choose(app.model_choice, 0)
+        effort = ["-c", 'model_reasoning_effort="high"']
+        self.assertEqual(app.session_command([]), effort)
+        self.assertEqual(app.session_command(["fork", "id"]), ["fork", *effort, "id"])
+        app.manager = Mock(**{"saved_model.return_value": "saved"})
+        self.assertEqual(app.session_command(["resume", "id"]), ["resume", "--model", "saved", *effort, "id"])
+        app.manager.saved_model.assert_called_once_with("id")
 
 
 if __name__ == "__main__":
